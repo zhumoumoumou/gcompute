@@ -39,3 +39,22 @@ Use `jobs.get`, `jobs.events` and `jobs.explain` for progress. Idempotency is sc
 * Limits — one scheduler instance per database. The current small-installation design serializes state mutations, keeps 2,000 recent events and retains job receipts. Unknown leases block new conflicting work. Data loss, preemption or externally changed credentials can require manual recovery.
 
 CI builds and tests the image on pull requests. Successful main builds publish a compressed Docker image and SHA-256 in GitHub Releases. Review updates before opting in on a host.
+
+## Distribution and opt-in upgrades
+
+The [latest release](https://github.com/zhumoumoumou/gcompute/releases/latest) includes an amd64 server image, a Python/OpenSSH client ZIP and checksums. The release job only runs for main and uses the repository token. No host key or cloud grant is needed in CI.
+
+On a trusted host with systemd user sessions, curl, Python 3.11+ and sudo Docker, run `touch .state/follow && sh follow` after the initial service install. This starts a project-specific transient user timer. It polls about every five minutes. A reboot clears the timer. The next client connection re-arms it, or run `sh follow` on the host. Docker's restart policy covers the app and database separately.
+
+* The updater checks the upstream repository ID, main HEAD, successful workflow, release actor, asset digest and image label. This relies on trust in the upstream repository, GitHub and HTTPS. Only opt in if you trust maintainers with the code that handles your Google grants. Forks should review and change the pinned upstream before enabling.
+* New tasks wait during the cutover. Active or uncertain leases and any unreleased workers block replacement. Connected stdio clients may need to reconnect. The release is accepted after database health, revision and session checks. Failed checks trigger an image rollback. Database migrations are outside this mechanism.
+* `touch .state/hold` pauses future updates. `journalctl --user -u gcompute-refresh.service` shows attempts. `python3 -B update.py` runs an immediate check. Host scripts, client and Compose config stay under operator control. A failed revision stays blocked in `.state/failed` pending review.
+
+## Cloud worker contract
+
+Use a dedicated bucket per trusted environment. Give the worker identity only the data access required for the queue and templates. Jobs and receipts live under `gcompute/<lane>/<lease>` with create-only claims. The compute image and scheduler must contain identical template files. Do not edit running machines by hand. Set object retention and lifecycle according to data ownership.
+
+* Cloud Run must be a preconfigured **Job** running `python worker.py` with zero platform retries. Pool name is the Job name and zone is its region. The submitter needs permission to run with overrides. The service passes the bucket and lease through environment overrides.
+* GCE requires an approved global instance template with one disposable boot disk, worker dependencies and boot service running `python worker.py` with `GCOMPUTE_BUCKET`. Set `GCOMPUTE_SLOTS` to the pool slot count, at most one per GPU. The VM's own name identifies its lane. Do not use a template containing persistent output disks or external side effects. The scheduler uses a provider-side runtime limit. An interrupted job is quarantined pending reconciliation, not automatically reissued.
+* The transfer template takes `assets` entries with `object` under `gcompute/inputs/`, `size` in bytes and `sha256`. The Linux worker reuses verified content under `GCOMPUTE_CACHE`, resuming chunks by pinned object generation. Schedule only trusted manifests and bound cache volume size. Never store sole copies of deliverables on disposable disks.
+* Console and MCP users have different actions but share one operator account. No arbitrary code submission or multi-tenant isolation. High-memory shapes, availability and consumption rates vary. Verify actual charges and uploaded deliverables separately.

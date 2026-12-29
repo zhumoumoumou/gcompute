@@ -22,7 +22,7 @@ a = p.parse_args()
 if a.host.startswith("-"):
     p.error("invalid SSH host")
 ssh = ["ssh", "-T", "-o", "ServerAliveInterval=25", "-o", "ExitOnForwardFailure=yes"]
-base = "cd ~/gcompute && sh service exec -T app python bridge.py"
+base = "cd ~/gcompute && { sh follow >/dev/null 2>&1 || true; } && sh service exec -T app python bridge.py"
 
 
 def remote(args, **kw):

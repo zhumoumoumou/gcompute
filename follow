@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+[ -f .state/follow ] || exit 0
+systemctl --user is-active --quiet gcompute-refresh.timer && exit 0
+exec systemd-run --user --quiet --collect --unit=gcompute-refresh --on-active=90s --on-unit-inactive=300s --timer-property=AccuracySec=10s --property=WorkingDirectory="$PWD" /usr/bin/python3 -B "$PWD/update.py"
