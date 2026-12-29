@@ -5,9 +5,18 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.credentials import Credentials
 from engine import tx, check, event, digest
 from providers import unseal
+from artifacts import declared, archive_artifact
+from threading import Lock
+
+archive_lock = Lock()
 
 
 def run(batch, authorize_write=False):
+    with archive_lock:
+        return _run(batch, authorize_write)
+
+
+def _run(batch, authorize_write):
     with tx(True) as s:
         grant = unseal(s["vault"]["colab"])
         check(batch in s["closed"], "close batch first")
@@ -81,6 +90,23 @@ def run(batch, authorize_write=False):
     )
     name = batch + "-" + h[:16] + ".json"
     dest = folder["id"]
+    verified = []
+    for j in sorted(s["jobs"].values(), key=lambda j: j["id"]):
+        if j["batch"] != batch:
+            continue
+        for item in declared(j):
+            verified.append(
+                archive_artifact(
+                    j,
+                    item,
+                    s["pools"].get(j["pool"]),
+                    dest,
+                    find,
+                    session,
+                    get,
+                    authorize_write,
+                )
+            )
     x = find(dest, name)
     if not x and authorize_write:
         meta = json.dumps({"name": name, "parents": [dest]}).encode()
@@ -108,6 +134,8 @@ def run(batch, authorize_write=False):
         "Drive receipt mismatch",
     )
     rec = dict(name=name, size=len(data), sha256=h, id=x["id"], scope="receipt only")
+    if verified:
+        rec.update(artifacts=verified, scope="receipt and declared artifacts")
     with tx() as s:
         s.setdefault("archive", {})[batch] = rec
         event(s, batch, "Drive receipt verified")

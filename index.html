@@ -42,7 +42,7 @@ dialog{border:0;border-radius:12px;width:min(620px,94vw)}dialog::backdrop{backgr
 <p>Drive 配额项目（不改变计费授权）</p><input id="quota" placeholder="Google Cloud 项目 ID"><button onclick="act('quota_project',{project:el('quota').value})">保存</button>
 <pre id="archived"></pre>
 <pre id="forecast"></pre>下次 CU 发放 <input type="datetime-local" id="grant"> <button onclick="act('next_grant',{at:Math.floor(Date.parse(el('grant').value)/1000)})">登记</button>
-<p>关闭批次后无法再追加任务。归档仅上传结果回执，不包含外部大文件。</p>
+<p>关闭批次后无法再追加任务。归档会将结果回执和模板明确声明的 GCS 产物写入个人 Drive，并按路径、字节和 SHA-256 核验。大文件经过 VPS，需预留流量。</p>
 <input id="closeid" placeholder="批次名称"><button onclick="act('close',{batch:el('closeid').value})">关闭批次</button> <button onclick="show('archive',{batch:el('closeid').value})">归档回执至 Drive 并校验</button></details></section>
 <section><details><summary>调度策略和授权</summary>
 <p>开启创建后，任务还需显式选择 reuse_or_create。GCP 估算与账单存在偏差，无法保证零扣费。高内存和显存分别配置。</p>

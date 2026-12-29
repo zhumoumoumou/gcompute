@@ -33,6 +33,8 @@ def execute(bucket, name, item, slot):
         if digest(src) != item["code_sha"]:
             raise RuntimeError("template version")
         env = dict(os.environ)
+        env["GCOMPUTE_LEASE"] = item["lease"]
+        env["GCOMPUTE_SPEC_SHA"] = item["spec_sha"]
         if slot is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(slot)
         if shutil.which("nvidia-smi"):

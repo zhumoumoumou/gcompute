@@ -28,7 +28,15 @@ Call `jobs.templates` to see the task schema, then `jobs.plan` and `jobs.submit`
 {"spec":{"batch":"example","key":"one","provider":"demo","template":"health","params":{"duration":4}}}
 ```
 
-Use `jobs.get`, `jobs.events` and `jobs.explain` for progress. Idempotency is scoped to batch and key. Dependencies are job IDs in the same batch. `jobs.cancel` waits for confirmation. `jobs.resume` starts another attempt after a confirmed terminal failure. Retrying does not restore arbitrary process memory. `batches.close` is irreversible. It drains owned compute after leases expire. `artifacts.verify` checks stored result integrity. The optional Drive archive covers **result receipts only**, not the original large artifacts.
+Use `jobs.get`, `jobs.events` and `jobs.explain` for progress. Idempotency is scoped to batch and key. Dependencies are job IDs in the same batch. `jobs.cancel` requests cancellation. `jobs.resume` starts another attempt after a confirmed terminal failure. Retrying does not restore arbitrary process memory. `batches.close` is irreversible. It drains owned compute after leases expire. `artifacts.verify` checks stored result integrity.
+
+### Recovery and export
+
+The console can archive closed batches to private Drive files. Set a quota project using the dashboard or the Cloud command (the active gcloud project). A worker can use `transfer.upload` with `GCOMPUTE_LEASE`, returning the metadata under `result["artifacts"]`. Only explicit GCS outputs under the matching lease can be archived. The gateway streams these files via the VPS, so plan for network charges. The upload uses resumable requests, then checks remote identity, parent, size and SHA-256. Verification works without the original bucket once uploaded. It does not scan arbitrary training directories. Preserve the source if a transfer fails.
+
+Use `checkpoints.Checkpoints` inside GCS workers to publish immutable JSON progress up to 1 MiB. Names include the job and request digest. Store large optimizer and RNG states as separately verified objects and include their manifest in progress. The example `checkpoint` template with `{"interrupt_once":true}` intentionally fails once at step 2. Retry the same job to resume and export a proof. No automatic retraining or assumption that an inference file is a complete checkpoint.
+
+The optional console health checks require an idle account/queue and explicit consent. They isolate a single job and restore policy on completion or timeout, even if the console disconnects. Cloud Run still needs a configured pool and confirmed budget. The SSH tunnel retries after disconnections. Session cookies can survive a service upgrade until expiry or logout.
 
 ## Controls
 

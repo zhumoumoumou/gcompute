@@ -132,7 +132,7 @@ def close(batch: str) -> dict:
 
 @m.tool(name="batches.verify_archive")
 def check_archive(batch: str) -> dict:
-    """Read and verify a previously archived private Drive receipt."""
+    """Read and verify the Drive receipt and any declared result files."""
     return rpc("check_archive", {"batch": batch})
 
 

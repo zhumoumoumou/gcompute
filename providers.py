@@ -322,6 +322,7 @@ def remote_request(j, r, pool):
             "params",
             "template",
             "code_sha",
+            "spec_sha",
             "min_vram_gib",
             "max_minutes",
         )

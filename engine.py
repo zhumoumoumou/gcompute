@@ -237,7 +237,7 @@ def plan(s, v):
     device = "CPU"
     cost = 0
     if kind == "colab":
-        if v["template"] == "transfer":
+        if v["template"] in ("transfer", "checkpoint"):
             return wait("GCS worker required")
         if "colab" not in s["vault"]:
             return wait("connect Google first")
@@ -370,6 +370,7 @@ def reserve(s):
             )
         if j["provider"] in ("gce", "run"):
             s["credits"]["usd"]["balance"] -= j["max_usd"]
+            j["artifact_bucket"] = s["pools"][j["pool"]]["bucket"]
         j.update(
             resource=rid,
             device=a["device"],

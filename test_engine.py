@@ -4,6 +4,86 @@ from worker import execute
 
 
 class Case(unittest.TestCase):
+    def test_checkpoint(self):
+        from checkpoints import Checkpoints
+        from unittest.mock import Mock
+        from google.api_core.exceptions import PreconditionFailed
+
+        bucket = Mock()
+        store = Checkpoints(bucket, "a" * 32, "b" * 64)
+        bucket.list_blobs.return_value = []
+        self.assertIsNone(store.restore())
+        store.save(2, {"sum": 3})
+        blob = bucket.blob.return_value
+        blob.name = bucket.blob.call_args.args[0]
+        blob.generation = 5
+        saved = blob.upload_from_string.call_args.args[0]
+        blob.size = len(saved)
+        bucket.list_blobs.return_value = [blob]
+        blob.download_as_bytes.return_value = saved
+        self.assertEqual(store.restore()["progress"]["sum"], 3)
+        blob.upload_from_string.side_effect = PreconditionFailed("exists")
+        store.save(2, {"sum": 3})
+        self.assertRaises(ValueError, store.save, 2, {"sum": 4})
+        blob.download_as_bytes.return_value = saved.replace(b'"sum":3', b'"sum":4')
+        self.assertRaises(ValueError, store.restore)
+
+    def test_archive_lease(self):
+        from artifacts import declared
+
+        j = dict(
+            provider="run",
+            state="succeeded",
+            lease="a",
+            result=dict(
+                result=dict(
+                    artifacts=[
+                        dict(
+                            name="out.bin",
+                            size=4,
+                            object="gcompute/results/b/out.bin",
+                            generation=1,
+                            sha256="a" * 64,
+                        )
+                    ]
+                )
+            ),
+        )
+        self.assertRaises(ValueError, declared, j)
+        j["lease"] = "b"
+        self.assertEqual(len(declared(j)), 1)
+
+    def test_resumable(self):
+        from artifacts import transfer
+        import io
+        from unittest.mock import Mock, patch
+
+        session = Mock()
+        final = Mock(status_code=200)
+        final.json.return_value = {"id": "ok"}
+        session.put.side_effect = [
+            Mock(status_code=503),
+            Mock(status_code=308, headers={}),
+            Mock(status_code=308, headers={"Range": "bytes=0-1"}),
+            final,
+        ]
+        with patch("artifacts.time.sleep"):
+            self.assertEqual(
+                transfer(
+                    session, io.BytesIO(b"abcd"), "https://www.googleapis.com/upload", 4
+                ),
+                "ok",
+            )
+        self.assertEqual(session.put.call_args_list[-1].kwargs["data"], b"cd")
+        self.assertRaises(
+            ValueError,
+            transfer,
+            session,
+            io.BytesIO(b"abcd"),
+            "https://example.org/upload",
+            4,
+        )
+
     def test_maintenance(self):
         from providers import maintenance
 
