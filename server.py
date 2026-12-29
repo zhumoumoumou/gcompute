@@ -131,6 +131,14 @@ def login_config(req: Request):
     return r
 
 
+@app.get("/cloud_client.py")
+def remote_client(req: Request):
+    remote.endpoint(req)
+    return FileResponse(
+        ROOT / "cloud_client.py", media_type="text/plain", filename="cloud_client.py"
+    )
+
+
 @app.get("/health")
 def health():
     with tx(True):

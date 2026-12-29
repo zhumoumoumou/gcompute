@@ -208,3 +208,51 @@ class Remote(unittest.TestCase):
         s["jobs"]["j"] = dict(resource="r", provider="gce", state="running")
         self.assertEqual(limits.halt(s)["retained"], ["r"])
         self.assertEqual(s["jobs"]["j"]["state"], "running")
+
+    def test_cloud_adc(self):
+        import cloud_client, json
+        from unittest.mock import MagicMock, mock_open
+
+        cfg = dict(
+            type="external_account",
+            credential_source=dict(
+                url="https://proxy/oidc", format=dict(subject_token_field_name="value")
+            ),
+            token_url="https://proxy/sts",
+            service_account_impersonation_url="https://proxy/impersonate",
+            audience="example",
+            subject_token_type="urn:test",
+        )
+
+        def response(obj):
+            r = MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps(obj)
+            return r
+
+        with (
+            patch.dict(
+                "os.environ",
+                {"GOOGLE_APPLICATION_CREDENTIALS": "config.json", "GCOMPUTE_TOKEN": ""},
+            ),
+            patch("builtins.open", mock_open(read_data=json.dumps(cfg))),
+        ):
+            c = cloud_client.Client(
+                "https://test.example/mcp", "caller@example.iam.gserviceaccount.com"
+            )
+            with patch.object(
+                c.opener,
+                "open",
+                side_effect=[
+                    response(dict(value="subject")),
+                    response(dict(access_token="federated")),
+                    response(dict(accessToken="access")),
+                    response(dict(token="identity")),
+                ],
+            ) as op:
+                self.assertEqual(c.token(), "identity")
+                self.assertEqual(c.token(), "identity")
+                self.assertEqual(op.call_count, 4)
+                with patch.dict(
+                    "os.environ", {"GCOMPUTE_TOKEN": "network-placeholder"}
+                ):
+                    self.assertEqual(c.token(), "network-placeholder")

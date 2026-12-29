@@ -8,6 +8,80 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def access_token(opener):
+    """Codex Cloud can expose Google external_account ADC via an HTTPS credential broker."""
+    path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if path:
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+        if (
+            config.get("type") == "external_account"
+            and urllib.parse.urlsplit(config["token_url"]).hostname == "proxy"
+        ):
+            src = config["credential_source"]
+            endpoints = (
+                src["url"],
+                config["token_url"],
+                config["service_account_impersonation_url"],
+            )
+            for endpoint in endpoints:
+                u = urllib.parse.urlsplit(endpoint)
+                if (
+                    u.scheme != "https"
+                    or u.hostname != "proxy"
+                    or u.username
+                    or u.password
+                ):
+                    raise ValueError("unexpected ADC broker")
+
+            def request(req):
+                with opener.open(req, timeout=20) as r:
+                    return json.load(r)
+
+            subject = request(
+                urllib.request.Request(src["url"], headers=src.get("headers", {}))
+            )[src["format"]["subject_token_field_name"]]
+            payload = dict(
+                grant_type="urn:ietf:params:oauth:grant-type:token-exchange",
+                audience=config["audience"],
+                subject_token_type=config["subject_token_type"],
+                subject_token=subject,
+                requested_token_type="urn:ietf:params:oauth:token-type:access_token",
+                scope="https://www.googleapis.com/auth/iam",
+            )
+            sts = request(
+                urllib.request.Request(
+                    endpoints[1], data=urllib.parse.urlencode(payload).encode()
+                )
+            )["access_token"]
+            body = json.dumps(
+                dict(
+                    scope=["https://www.googleapis.com/auth/cloud-platform"],
+                    lifetime="3600s",
+                )
+            ).encode()
+            return request(
+                urllib.request.Request(
+                    endpoints[2],
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer " + sts,
+                    },
+                )
+            )["accessToken"]
+    try:
+        return subprocess.check_output(
+            ["gcloud", "auth", "print-access-token"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except FileNotFoundError:
+        raise ValueError(
+            "Need a Cloud ADC connection, gcloud or a scoped HTTP secret"
+        ) from None
+
+
 class Client:
     def __init__(self, endpoint, account=None):
         url = urllib.parse.urlsplit(endpoint)
@@ -38,11 +112,7 @@ class Client:
         ):
             raise ValueError("configure GCOMPUTE_TOKEN or GCOMPUTE_CALLER")
         # ADC on a federated Cloud environment can mint an audience-bound ID token.
-        bearer = subprocess.check_output(
-            ["gcloud", "auth", "print-access-token"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
+        bearer = access_token(self.opener)
         url = (
             "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
             + self.account
@@ -141,7 +211,11 @@ if __name__ == "__main__":
         main()
     except urllib.error.HTTPError as e:
         raise SystemExit(f"HTTP {e.code} from {urllib.parse.urlsplit(e.url).hostname}")
+    except urllib.error.URLError:
+        raise SystemExit(
+            "HTTPS connection failed. Check the cloud domain allowlist and proxy."
+        )
     except subprocess.CalledProcessError:
         raise SystemExit("Cloud identity unavailable")
     except (ValueError, KeyError) as e:
-        raise SystemExit(str(e))
+        raise SystemExit(str(e)[:160])

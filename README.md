@@ -38,10 +38,10 @@ For OAuth omit the bearer option, set `scopes = ["execute"]` if needed, then use
 
 ### Codex Cloud and CI
 
-Use the standalone Python 3 `cloud_client.py` in the release archive. Set `GCOMPUTE_URL` to the full HTTPS MCP URL. Choose **one** authentication path:
+Use the standalone Python 3 `cloud_client.py` in the release archive or download the same file from the server at `/cloud_client.py`. Set `GCOMPUTE_URL` to the full HTTPS MCP URL. Choose **one** authentication path:
 
 * Store `GCOMPUTE_TOKEN` once as an HTTP secret restricted to the exact HTTPS host. The tool sends the placeholder as a Bearer header. Do not commit credentials to a repository, place them in prompts or log HTTP headers.
-* Use an existing Google OIDC connection, `gcloud` and `GCOMPUTE_CALLER` set to a dedicated Google service-account email. Grant only `roles/iam.serviceAccountOpenIdTokenCreator` on that account to the connected identity. Register the immutable service-account unique ID as an `oidc` client's `sub` in the operator record. The caller account needs no project access. Allow the target host, Google auth endpoints and `iamcredentials.googleapis.com`. All environments sharing that connected identity have the same access. The ID token audience must exactly equal the MCP URL.
+* Use an existing Google OIDC connection, the HTTPS proxy external-account ADC configuration or `gcloud` and `GCOMPUTE_CALLER` set to a dedicated Google service-account email. Grant only `roles/iam.serviceAccountOpenIdTokenCreator` on that account to the connected identity. Register the immutable service-account unique ID as an `oidc` client's `sub` in the operator record. The caller account needs no project access. Allow the target host, Google auth endpoints and `iamcredentials.googleapis.com`. If the environment blocks signing ID tokens, use the scoped HTTP secret. All environments sharing that connected identity have the same access. The ID token audience must exactly equal the MCP URL.
 
 ```sh
 python cloud_client.py
