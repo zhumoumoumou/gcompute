@@ -1,5 +1,6 @@
 from engine import *
 import providers as api
+import limits
 
 
 class Pool(BaseModel):
@@ -256,17 +257,21 @@ def action(op, a, admin=False, actor=None):
                 cloud_until=s.get("gcp_until", 0),
                 renewable=bool(s.get("executor")),
                 budget=s.get("budget"),
-                reserved=__import__("limits").stats(s),
+                reserved=limits.stats(s),
                 halted=s.get("halt_paid", False),
+                client_budget=s.get("clients", {}).get(actor, {}).get("budget"),
+                client_reserved=limits.stats(s, actor) if actor else None,
             )
         if op == "resources":
             return dict(resources=summary(s)["resources"], discovered=s["inventory"])
         if op == "plan":
-            return plan(s, dict(spec(a), owner=actor))
+            view_only = actor and s["clients"][actor]["role"] == "read"
+            result = plan(s, dict(spec(a), owner=None if view_only else actor))
+            if view_only:
+                result["query_only"] = True
+            return result
         if op == "submit":
             if actor:
-                import limits
-
                 grant = s["clients"][actor]
                 check(
                     not grant.get("revoked") and grant["role"] in ("execute", "admin"),

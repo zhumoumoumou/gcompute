@@ -1,6 +1,6 @@
 """Remote access. No remote token grants dashboard administration."""
 
-import hashlib, secrets, re, time
+import hashlib, secrets, time
 from contextvars import ContextVar
 from engine import tx, check, now, event, ident
 import limits
@@ -185,6 +185,16 @@ def authenticate(token, origin, method):
         except Exception:
             return None
     h = sha(token)
+    with tx(True) as snapshot:
+        if not any(
+            enabled(x)
+            and (
+                (claims and x.get("sub") and x["sub"] == claims.get("sub"))
+                or h in (x.get("key_hash"), x.get("access"))
+            )
+            for x in snapshot.get("clients", {}).values()
+        ):
+            return None
     with tx() as s:
         for c in s.get("clients", {}).values():
             if not enabled(c):

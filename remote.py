@@ -2,7 +2,7 @@
 
 import asyncio, json, re
 from fastapi import Request, HTTPException
-from fastapi.responses import JSONResponse, Response, RedirectResponse, HTMLResponse
+from fastapi.responses import JSONResponse, Response, RedirectResponse
 from urllib.parse import urlencode, parse_qs, urlsplit
 import bridge, access
 from engine import now, tx, check, ident
@@ -48,10 +48,24 @@ def rpc_error(i, code, why):
     return JSONResponse(dict(jsonrpc="2.0", id=i, error=dict(code=code, message=why)))
 
 
+def challenge(origin):
+    return JSONResponse(
+        dict(error="invalid_token"),
+        401,
+        headers={
+            "WWW-Authenticate": 'Bearer resource_metadata="'
+            + origin
+            + '/.well-known/oauth-protected-resource/mcp"'
+        },
+    )
+
+
 async def remote(req: Request):
     origin = endpoint(req)
     auth = req.headers.get("authorization", "")
     token = auth[7:] if auth.startswith("Bearer ") else ""
+    if not token:
+        return challenge(origin)
     if req.method == "POST":
         try:
             body = await req.json()
@@ -76,15 +90,7 @@ async def remote(req: Request):
     )
     c = await asyncio.to_thread(access.authenticate, token, origin, label)
     if not c:
-        return JSONResponse(
-            dict(error="invalid_token"),
-            401,
-            headers={
-                "WWW-Authenticate": 'Bearer resource_metadata="'
-                + origin
-                + '/.well-known/oauth-protected-resource/mcp"'
-            },
-        )
+        return challenge(origin)
     if req.method != "POST":
         return Response(status_code=405, headers={"Allow": "POST"})
     if body.get("jsonrpc") != "2.0" or not isinstance(method, str):
@@ -142,6 +148,7 @@ def invalid(error="invalid_request"):
 def loopback(uri):
     return (
         isinstance(uri, str)
+        and len(uri) <= 400
         and bool(
             re.fullmatch(
                 r"http://(?:localhost|127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}/[a-zA-Z0-9_./~-]*",
@@ -157,6 +164,9 @@ def bounded(s, key):
     for i in list(items):
         if items[i]["expires"] <= now():
             del items[i]
+    if len(items) >= 500 and key != "codes":
+        oldest = min(items, key=lambda k: items[k]["expires"])
+        del items[oldest]
     check(len(items) < 500, "too many outstanding requests")
     return items
 

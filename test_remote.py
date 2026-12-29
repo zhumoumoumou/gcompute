@@ -165,3 +165,46 @@ class Remote(unittest.TestCase):
         self.assertEqual(j["state"], "cancel_pending")
         self.assertTrue(s["resources"][j["resource"]]["emergency"])
         self.assertTrue(s["halt_paid"])
+
+    def test_no_identity_or_wrong_scope(self):
+        self.assertEqual(self.http.post("/mcp").status_code, 401)
+        self.assertEqual(
+            self.http.get("/.well-known/oauth-protected-resource/mcp").json()[
+                "resource"
+            ],
+            "https://test.example/mcp",
+        )
+        c = access.new_client(self.s, "Federated", "read", sub="approved", type="oidc")
+        with patch("access.google_id", return_value={"sub": "unrelated"}):
+            self.assertEqual(self.request("a.b.c").status_code, 401)
+        with patch("access.google_id", return_value={"sub": "approved"}) as verify:
+            self.assertEqual(self.request("a.b.c").status_code, 200)
+            verify.assert_called_once_with("a.b.c", "https://test.example/mcp")
+            access.manage("revoke", c)
+            self.assertEqual(self.request("a.b.c").status_code, 401)
+
+    def test_budget_rollover_and_protection(self):
+        s = self.s
+        s["budget"] = limits.limits(dict(job=5, day=15, month=100))
+        c = access.new_client(
+            s,
+            "agent",
+            "execute",
+            True,
+            budget=limits.limits(dict(job=1, day=1, month=1)),
+        )
+        v = dict(id="job", provider="run", owner=c["id"], attempt=0, max_usd=1)
+        with patch("limits.now", return_value=1735689600):
+            limits.charge(s, v)
+            self.assertEqual(limits.blocked(s, v), "reservation limit")
+        with patch("limits.now", return_value=1735776000):
+            self.assertEqual(limits.stats(s)["day"], 0)
+            self.assertEqual(limits.blocked(s, v), "reservation limit")
+        with patch("limits.now", return_value=1738368000):
+            self.assertIsNone(limits.blocked(s, v))
+        s["resources"]["r"] = dict(
+            id="r", provider="gce", protected=True, state="ready"
+        )
+        s["jobs"]["j"] = dict(resource="r", provider="gce", state="running")
+        self.assertEqual(limits.halt(s)["retained"], ["r"])
+        self.assertEqual(s["jobs"]["j"]["state"], "running")

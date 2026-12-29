@@ -76,6 +76,12 @@ const reasons = {
   "Cloud disabled": "未开启 GCP 调度",
   "approved pool required": "请选择有效资源池",
   "Cloud budget": "预留预算不足",
+  "reservation limit": "超过单次、当日或当月预算",
+  "paid concurrency": "达到付费并发上限",
+  "paid access denied": "此客户端未获付费授权",
+  "client disabled": "客户端无执行权限",
+  "paid dispatch stopped": "付费调度已紧急停止",
+  "require job <= day <= month": "单次上限不能高于日上限，日上限不能高于月上限",
   "refresh confirmed credit": "请确认可用额度与有效期",
   "Cloud token too short": "请重新连接 Cloud 或缩短时限",
   "connect Google first": "请先授权 Google",
@@ -197,7 +203,9 @@ async function api(path, obj = {}) {
     $("shell").hidden = true;
     $("gate").hidden = false;
     await showSignin();
-    throw Error("会话已失效");
+    const err = Error("会话已失效");
+    err.signIn = true;
+    throw err;
   }
   const v = await res.json();
   if (!res.ok) throw Error(v.error || "操作失败");
@@ -229,6 +237,10 @@ function lines() {
 function stat(icon, label, value, unit, hint, tone, tint, hot = false) {
   return `<div class="stat ${hot ? "hot" : ""}" style="--tone:${tone};--tint:${tint}">${hot ? lines() : ""}<div class="kname"><span class="square">${ico(icon)}</span>${label}</div><div class="num">${value}<em>${unit}</em></div><div class="desc">${hint}</div></div>`;
 }
+function availableUSD() {
+  if (!s.budget) return s.credits.usd?.balance;
+  return Math.max(0, Math.min(s.budget.day - s.reserved.day, s.budget.month - s.reserved.month));
+}
 function stats() {
   const cu = s.credits.cu,
     usd = s.credits.usd,
@@ -238,7 +250,7 @@ function stats() {
   const done = s.jobs.filter((j) => ["succeeded", "failed"].includes(j.state)).length;
   const stale = cu && now() - cu.at > 150;
   return `<div class="stats">${stat("bolt", "Colab 余额", cu ? cu.balance.toFixed(2) : "—", "CU", cu ? (stale ? "上次读取 " + date(cu.at, true) + " · 待刷新" : cu.rate.toFixed(2) + " CU / 小时") : "等待授权", "#fff", "#fff", true)}
- ${stat("credits", "Cloud 可用预算", usd ? "$" + usd.balance.toFixed(2) : "—", "USD", usd ? (now() > usd.expires || now() - usd.at > 3600 ? "需重新确认" : "已扣除预留金额") : "尚未登记预算", "#327ae6", "#eaf3ff")}
+ ${stat("credits", "Cloud 可用预算", availableUSD() != null ? "$" + availableUSD().toFixed(2) : "—", "USD", s.budget ? (s.halt_paid ? "已紧急停止" : "今日已预留 " + rate(s.reserved.day) + " · UTC") : usd ? (now() > usd.expires || now() - usd.at > 3600 ? "需重新确认" : "已扣除预留金额") : "尚未登记预算", "#327ae6", "#eaf3ff")}
  ${stat("activity", "运行中任务", active, "项", "排队中 <strong>" + queue + "</strong> 项", "#119f8f", "#dff7f3")}
  ${stat("check", "已完成任务", success, "项", done ? "成功率 <strong>" + ((success / done) * 100).toFixed(1) + "%</strong>" : "暂无已结束任务", "#7754e5", "#f0eaff")}</div>`;
 }
@@ -402,7 +414,7 @@ function directory() {
  ${prime("lookup", "查询", "machines")}</div>
  <div class="queryNote" id="mNote"></div><div id="machinesTable"></div></section>
  <div class="twocol">${panel("Colab 额度", pair({ 上次读取: date(s.credits.cu?.at), 余额: s.credits.cu ? s.credits.cu.balance.toFixed(2) + " CU" : "—", 预留后可用: s.forecast.available ? s.forecast.spare.toFixed(2) + " CU" : "—", 实时性: s.credits.cu && now() - s.credits.cu.at <= 150 ? "近期读数" : "需刷新" }), link("refresh", "刷新"))}
- ${panel("Cloud 预算", pair({ 可用预算: rate(s.credits.usd?.balance), 确认时间: date(s.credits.usd?.at), 授权状态: s.renewable ? "自动续期" : s.gcp_until > now() ? "有效" : "未连接或已过期", 创建权限: s.policy.cloud_enabled && s.policy.allow_create ? "允许申请" : "关闭" }), '<a href="#credits">管理预算</a>')}</div>`;
+ ${panel("Cloud 预算", pair({ 可用预算: rate(availableUSD()), 本月预留: rate(s.reserved.month), 授权状态: s.renewable ? "自动续期" : s.gcp_until > now() ? "有效" : "未连接或已过期", 创建权限: s.policy.cloud_enabled && s.policy.allow_create ? "允许申请" : "关闭" }), '<a href="#credits">管理预算</a>')}</div>`;
 }
 function machineArgs() {
   const view = machineView,
@@ -985,7 +997,7 @@ function view() {
         ) +
         panel(
           "连接说明",
-          `<p>在已登录 Google Cloud 的客户端运行 cloud.cmd，授权后登记已有的实例模板或 Cloud Run Job。检查操作只读取配置和当前身份的存储权限。</p><p>计算端需要同版本 worker.py、专用存储桶和运行身份。请在开启调度前核对价格、区域、身份和预算。</p><a target="_blank" rel="noopener" href="https://github.com/zhumoumoumou/gcompute#cloud-worker-contract">查看部署说明 ↗</a>`,
+          `<p>${s.renewable ? "执行身份自动续期。" : "使用 cloud.cmd 提供临时授权。"}登记已有的实例模板或 Cloud Run Job。检查操作只读取配置和当前身份的存储权限。</p><p>计算端需要同版本 worker.py、专用存储桶和运行身份。请在开启调度前核对价格、区域、身份和预算。</p><a target="_blank" rel="noopener" href="https://github.com/zhumoumoumou/gcompute#cloud-worker-contract">查看部署说明 ↗</a>`,
         )
       );
     case "credits":
@@ -1304,7 +1316,9 @@ async function showSecret(action, payload) {
   modal(
     "仅显示一次",
     "<p>仅保存到可信设备的凭据管理器。不要发送给聊天或提交到仓库。</p>" +
-      json(r.url || r.token) +
+      "<pre>" +
+      esc(r.url || r.token) +
+      "</pre>" +
       actions(btn("x", "完成")),
   );
   await showAccess();
@@ -1782,4 +1796,6 @@ async function start() {
     if (!document.hidden && !$("modal").open) refresh().catch(failure);
   }, 5000);
 }
-start().catch(failure);
+start().catch((e) => {
+  if (!e.signIn) failure(e);
+});

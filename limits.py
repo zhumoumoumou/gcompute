@@ -63,7 +63,7 @@ def blocked(s, v):
         if not budget:
             continue
         usage = stats(s, who)
-        cost = v["max_usd"]
+        cost = micros(v["max_usd"]) / 1e6
         if cost > budget["job"] or any(
             round(usage[k] + cost, 6) > budget[k] for k in ("day", "month")
         ):
@@ -74,14 +74,18 @@ def blocked(s, v):
         return "set persistent budget"
 
 
-def charge(s, j):
+def micros(x):
     import decimal
 
-    cost = int(
-        (decimal.Decimal(str(j["max_usd"])) * 1000000).to_integral_value(
+    return int(
+        (decimal.Decimal(str(x)) * 1000000).to_integral_value(
             rounding=decimal.ROUND_CEILING
         )
     )
+
+
+def charge(s, j):
+    cost = micros(j["max_usd"])
     s.setdefault("reservations", []).append(
         dict(
             date=time.strftime("%Y-%m-%d", time.gmtime(now())),
@@ -101,7 +105,10 @@ def halt(s):
             continue
         if j["state"] == "queued":
             j.update(state="cancelled", ended=now())
-        elif j["state"] in ("running", "starting"):
+        elif j["state"] in ("running", "starting") and not any(
+            s["resources"].get(j.get("resource"), {}).get(k)
+            for k in ("protected", "borrowed")
+        ):
             j["state"] = "cancel_pending"
     for r in s["resources"].values():
         if (

@@ -495,6 +495,8 @@ def forecast(s):
 
 
 def summary(s):
+    import limits
+
     jobs = [
         dict(j, plan=plan(s, j)) if j["state"] == "queued" else j
         for j in s["jobs"].values()
@@ -512,6 +514,7 @@ def summary(s):
         gcp_until=s.get("gcp_until", 0),
         renewable=bool(s.get("executor")),
         budget=s.get("budget"),
+        reserved=limits.stats(s),
         halt_paid=s.get("halt_paid", False),
         templates=list(TEMPLATES),
         resources=[
