@@ -21,7 +21,18 @@ p.add_argument(
 a = p.parse_args()
 if a.host.startswith("-"):
     p.error("invalid SSH host")
-ssh = ["ssh", "-T", "-o", "ServerAliveInterval=25", "-o", "ExitOnForwardFailure=yes"]
+ssh = [
+    "ssh",
+    "-T",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ExitOnForwardFailure=yes",
+]
 base = "cd ~/gcompute && { sh follow >/dev/null 2>&1 || true; } && sh service exec -T app python bridge.py"
 
 
@@ -38,7 +49,12 @@ if a.action == "cloud":
     ).strip()
     if not token or "\n" in token:
         raise SystemExit("No Google Cloud session")
-    data = json.dumps(dict(token=token, expires=int(time.time()) + 3000))
+    project = subprocess.check_output(
+        [binary, "config", "get-value", "project"], text=True
+    ).strip()
+    data = json.dumps(
+        dict(token=token, expires=int(time.time()) + 3000, project=project)
+    )
     sys.exit(remote("cloud_login", input=data, text=True).returncode)
 if a.action == "check":
     sys.exit(remote("credits", input="{}", text=True).returncode)
@@ -70,7 +86,18 @@ try:
     print(
         "Console connected. Leave this window open. Ctrl+C to disconnect.", flush=True
     )
-    tunnel.wait()
+    failures = 0
+    while True:
+        started = time.monotonic()
+        tunnel.wait()
+        failures = 1 if time.monotonic() - started > 60 else failures + 1
+        if failures > 6:
+            raise SystemExit("SSH unavailable, restart the client")
+        time.sleep(min(15, 2**failures))
+        print("Restoring SSH tunnel", flush=True)
+        tunnel = subprocess.Popen(
+            ssh + ["-N", "-L", "127.0.0.1:18792:127.0.0.1:18792", a.host]
+        )
 except KeyboardInterrupt:
     pass
 finally:

@@ -132,6 +132,11 @@ def execute(j):
                 s["resources"][rid]["cache_key"] = j["cache_key"]
             finish(j, "failed" if receipt.get("error") else "succeeded", receipt)
             return
+    except api.Rejected as e:
+        with tx() as s:
+            s["jobs"][j["id"]]["error"] = str(e)
+            event(s, j["id"], "provision rejected: " + str(e))
+        finish(j, "failed")
     except Exception as e:
         with tx() as s:
             event(s, j["id"], "provider uncertainty: " + type(e).__name__)
@@ -150,9 +155,30 @@ def release(r, pool):
         event(s, r["id"], "released" if ok else "release unconfirmed")
 
 
+def expire_windows(s):
+    window = s.get("test_window")
+    if window and (
+        window["until"] <= now()
+        or all(s["jobs"][i]["state"] in FINAL for i in window["ids"])
+    ):
+        s.pop("test_window")
+        s["policy"].update(window["previous"])
+        for i in window["ids"]:
+            j = s["jobs"][i]
+            if j["state"] == "queued":
+                j.update(state="cancelled", ended=now())
+            r = s["resources"].get(j.get("resource"))
+            if r:
+                r["drain"] = True
+        event(s, window["batch"], "test policy restored")
+
+
 def tick():
     todo = []
     with tx() as s:
+        if s.get("gcp_until", 0) <= now():
+            s["vault"].pop("gcp", None)
+        expire_windows(s)
         for j in s["jobs"].values():
             if j["state"] == "queued" and j["deadline"] and now() >= j["deadline"]:
                 j.update(state="cancelled", ended=now())

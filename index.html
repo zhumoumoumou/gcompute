@@ -25,6 +25,11 @@ dialog{border:0;border-radius:12px;width:min(620px,94vw)}dialog::backdrop{backgr
 <div id="body" hidden>
 <nav><button class="primary" onclick="google()">连接 Google / Colab</button><button onclick="act('refresh')">刷新 CU</button><button onclick="act('cloud_inventory')">刷新 GCE</button><button onclick="show('profile')">性能记录</button><button onclick="show('usage')">批次用量</button><button onclick="logout()">退出</button></nav>
 <div id="cards" class="cards"></div>
+<details><summary>受限实机自检</summary>
+<p>仅空队列可用。自检最多 3 分钟，结束后排空测试资源并恢复策略。外部账单可能延迟。</p>
+<button onclick="if(confirm('申请单张 T4 进行健康检查？估算上限 0.25 CU。'))act('refresh').then(()=>show('selfcheck',{provider:'colab'}))">Colab 自检</button>
+<input placeholder="Cloud Run 资源池" id="checkpool"><button onclick="if(confirm('仅使用已登记预算运行，预留 0.015 美元。'))show('selfcheck',{provider:'run',pool:el('checkpool').value})">Cloud Run 自检</button>
+<button onclick="act('cloud_logout')">仅断开 GCP</button></details>
 <section><div class="line"><h2>任务队列</h2><div><button onclick="toggle()">暂停 / 恢复调度</button> <button class="primary" onclick="demo()">模拟任务</button></div></div>
 <div id="jobs"></div>
 <details><summary>提交模板任务</summary><small>使用已安装模板。请勿填写密钥。默认只模拟。优先级 0–9，9 最高。</small>
@@ -34,6 +39,8 @@ dialog{border:0;border-radius:12px;width:min(620px,94vw)}dialog::backdrop{backgr
 <input placeholder="Colab remote" id="remote"><input placeholder="批次" id="batch">
 <button onclick="if(confirm('确认该会话归你管理、后台任务均已结束且允许独占执行？借用结束后不会代你停机。'))act('adopt',{remote:el('remote').value,batch:el('batch').value,confirmed:true})">借用空闲会话</button></details></section>
 <section><details><summary>预算预测与批次归档</summary>
+<p>Drive 配额项目（不改变计费授权）</p><input id="quota" placeholder="Google Cloud 项目 ID"><button onclick="act('quota_project',{project:el('quota').value})">保存</button>
+<pre id="archived"></pre>
 <pre id="forecast"></pre>下次 CU 发放 <input type="datetime-local" id="grant"> <button onclick="act('next_grant',{at:Math.floor(Date.parse(el('grant').value)/1000)})">登记</button>
 <p>关闭批次后无法再追加任务。归档仅上传结果回执，不包含外部大文件。</p>
 <input id="closeid" placeholder="批次名称"><button onclick="act('close',{batch:el('closeid').value})">关闭批次</button> <button onclick="show('archive',{batch:el('closeid').value})">归档回执至 Drive 并校验</button></details></section>
@@ -85,6 +92,8 @@ async function refresh(){
  el('resources').innerHTML=table(['实例','类型','状态','引用','操作'],s.resources.filter(r=>r.state!=='released').map(r=>[esc(r.id),esc(r.provider+' / '+r.device),esc(r.state)+(r.drain?' · 退出中':''),r.refs,btn('protect',r.id,r.protected?'解除保护':'保护',',enabled:'+!r.protected)+btn('drain',r.id,'排空')]))
  el('inventory').textContent=pretty(s.inventory);el('pools').textContent=pretty(s.pools)
  el('forecast').textContent=pretty(s.forecast)
+ if(!el('quota').value && s.quota_project)el('quota').value=s.quota_project
+ el('archived').textContent=Object.entries(s.drive||{}).map(([name,x])=>name+' · Drive 已校验 · '+x.name+' · '+x.size+' B').join('\n')
  el('events').innerHTML=table(['时间','对象','事件'],s.events.slice(-12).reverse().map(e=>[fmt(e.at),esc(e.subject.slice(0,18)),esc(e.message)]))
 }
 async function start(){

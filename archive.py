@@ -37,7 +37,10 @@ def run(batch, authorize_write=False):
     check(len(data) < 4 * 1024 * 1024, "receipt bundle too large")
     h = hashlib.sha256(data).hexdigest()
     files = "https://www.googleapis.com/drive/v3/files"
-    session = AuthorizedSession(Credentials.from_authorized_user_info(grant))
+    credentials = Credentials.from_authorized_user_info(grant)
+    if s.get("quota_project"):
+        credentials = credentials.with_quota_project(s["quota_project"])
+    session = AuthorizedSession(credentials)
     fields = "id,parents,shared,trashed,name,mimeType,size,sha256Checksum,ownedByMe"
 
     def get(url=files, **kwargs):

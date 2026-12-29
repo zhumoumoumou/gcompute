@@ -1,4 +1,4 @@
-import os, secrets, json, logging
+import os, secrets, json, logging, hashlib
 from importlib.resources import files
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
@@ -18,7 +18,6 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
 ]
 tickets = {}
-sessions = {}
 flows = {}
 
 
@@ -70,7 +69,14 @@ def local(req):
 
 
 def browser(req):
-    return sessions.get(req.cookies.get("gc", ""), 0) > now()
+    token = req.cookies.get("gc", "")
+    if not token:
+        return False
+    with tx(True) as s:
+        return (
+            s.get("web_sessions", {}).get(hashlib.sha256(token.encode()).hexdigest(), 0)
+            > now()
+        )
 
 
 @app.get("/")
@@ -88,7 +94,7 @@ def health():
 def ticket(req: Request):
     if not local(req):
         raise HTTPException(403)
-    for table in [sessions, tickets]:
+    for table in [tickets]:
         for k in list(table):
             if table.get(k, 0) < now():
                 table.pop(k, None)
@@ -102,7 +108,12 @@ def login(req: Request, payload: dict):
     if tickets.pop(payload.get("ticket", ""), 0) < now():
         raise HTTPException(403)
     key = secrets.token_urlsafe(32)
-    sessions[key] = now() + 28800
+    with tx() as s:
+        table = s.setdefault("web_sessions", {})
+        for k, v in list(table.items()):
+            if v <= now():
+                table.pop(k)
+        table[hashlib.sha256(key.encode()).hexdigest()] = now() + 28800
     res = JSONResponse({"ok": True})
     res.set_cookie("gc", key, httponly=True, samesite="lax", max_age=28800)
     return res
@@ -112,7 +123,12 @@ def login(req: Request, payload: dict):
 def logout(req: Request):
     if req.headers.get("x-gc") != "1":
         raise HTTPException(403)
-    sessions.pop(req.cookies.get("gc", ""), None)
+    token = req.cookies.get("gc", "")
+    flows.pop(token, None)
+    with tx() as s:
+        s.setdefault("web_sessions", {}).pop(
+            hashlib.sha256(token.encode()).hexdigest(), None
+        )
     return {"ok": True}
 
 

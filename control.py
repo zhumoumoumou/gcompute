@@ -17,6 +17,57 @@ class Pool(BaseModel):
     spot: bool = True
 
 
+def start_check(s, provider, pool=""):
+    check(provider in ("colab", "run"), "test provider")
+    check(
+        not s.get("test_window")
+        and not s["policy"]["paused"]
+        and not any(j["state"] not in FINAL for j in s["jobs"].values()),
+        "queue is busy",
+    )
+    check(
+        not any(r["state"] != "released" for r in s["resources"].values()),
+        "managed resources still active",
+    )
+    if provider == "colab":
+        c = s["credits"].get("cu", {})
+        check(
+            c.get("active") == 0 and now() - c.get("at", 0) < 90,
+            "refresh Colab or wait until idle",
+        )
+    else:
+        check(
+            pool in s["pools"] and s["pools"][pool]["provider"] == "run",
+            "configure a Run pool",
+        )
+    batch = "check-" + ident()[:12]
+    s["test_window"] = dict(
+        batch=batch, until=now() + 300, previous=s["policy"].copy(), ids=[]
+    )
+    s["policy"].update(
+        allow_create=True, idle_seconds=0, cloud_enabled=provider == "run"
+    )
+    j = submit(
+        s,
+        dict(
+            batch=batch,
+            key="probe",
+            provider=provider,
+            pool=pool if provider == "run" else "",
+            mode="reuse_or_create",
+            template="health",
+            max_cu=0.25,
+            max_usd=0.015,
+            max_minutes=3,
+            deadline=now() + 240,
+        ),
+    )
+    s["test_window"]["ids"].append(j["id"])
+    check(plan(s, j)["ready"], plan(s, j).get("reason", "test unavailable"))
+    event(s, batch, "bounded check")
+    return dict(batch=batch, id=j["id"])
+
+
 def action(op, a, admin=False):
     if op in ("archive", "check_archive"):
         check(admin or op == "check_archive", "dashboard confirmation required")
@@ -236,7 +287,10 @@ def action(op, a, admin=False):
             event(s, r["id"], op)
             return r
         check(admin, "dashboard admin required")
+        if op == "selfcheck":
+            return start_check(s, a["provider"], a.get("pool", ""))
         if op == "policy":
+            check(not s.get("test_window"), "test in progress")
             s["policy"] = Policy(**a).model_dump()
         elif op == "next_grant":
             check(int(a["at"]) > now(), "invalid date")
@@ -268,7 +322,16 @@ def action(op, a, admin=False):
             s["credits"]["usd"] = dict(
                 balance=balance, expires=expires, at=now(), source="operator confirmed"
             )
-        elif op == "cloud_login":
+        elif op in ("cloud_login", "quota_project"):
+            if a.get("project"):
+                check(
+                    re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", a["project"]),
+                    "invalid project",
+                )
+                s["quota_project"] = a["project"]
+            if op == "quota_project":
+                event(s, "admin", op)
+                return {"ok": True}
             s["vault"]["gcp"] = api.seal(a["token"])
             s["gcp_until"] = int(a["expires"])
         elif op == "disconnect":
@@ -281,6 +344,18 @@ def action(op, a, admin=False):
                 "release resources first",
             )
             s.update(vault={}, credits={}, inventory=[], gcp_until=0)
+            s.pop("quota_project", None)
+            s.pop("next_grant", None)
+        elif op == "cloud_logout":
+            check(
+                not any(
+                    r["provider"] in ("gce", "run") and r["state"] != "released"
+                    for r in s["resources"].values()
+                ),
+                "Cloud resources active",
+            )
+            s["vault"].pop("gcp", None)
+            s["gcp_until"] = 0
         else:
             raise ValueError("unknown operation")
         event(s, "admin", op)

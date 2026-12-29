@@ -4,6 +4,21 @@ from worker import execute
 
 
 class Case(unittest.TestCase):
+    def test_maintenance(self):
+        from providers import maintenance
+
+        self.assertEqual(maintenance({"machineType": "e2-small"}, False), "MIGRATE")
+        self.assertEqual(maintenance({"machineType": "e2-small"}, True), "TERMINATE")
+        self.assertEqual(
+            maintenance({"machineType": "g4-standard-48"}, False), "TERMINATE"
+        )
+        self.assertEqual(
+            maintenance(
+                {"machineType": "n1-standard-8", "guestAccelerators": [{}]}, False
+            ),
+            "TERMINATE",
+        )
+
     def setUp(self):
         self.s = initial()
         self.a = {"key": "a", "batch": "checks"}
@@ -86,6 +101,30 @@ class Case(unittest.TestCase):
             b, "a", dict(spec(self.a), lease="a", id="test", expires=now() + 20), None
         )
         self.assertIn("python", json.loads(b.d["a.receipt"])["result"])
+
+    def test_temporary_policy(self):
+        from control import start_check
+        from scheduler import expire_windows
+
+        s = self.s
+        s["vault"]["colab"] = "mock"
+        s["credits"]["cu"] = dict(at=now(), balance=35, rate=0, active=0)
+        old = s["policy"].copy()
+        test = start_check(s, "colab")
+        self.assertEqual(plan(s, spec(self.a))["reason"], "exclusive check")
+        self.assertTrue(plan(s, s["jobs"][test["id"]])["ready"])
+        s["test_window"]["until"] = now() - 1
+        expire_windows(s)
+        self.assertEqual(old, s["policy"])
+        self.assertEqual(s["jobs"][test["id"]]["state"], "cancelled")
+
+    def test_no_admission_without_credit(self):
+        from control import start_check
+
+        s = self.s
+        s["pools"]["one"] = dict(provider="run", vram=0, device="CPU")
+        with self.assertRaisesRegex(ValueError, "refresh confirmed credit"):
+            start_check(s, "run", "one")
 
     def test_scope(self):
         submit(self.s, self.a)

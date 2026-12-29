@@ -202,6 +202,13 @@ def plan(s, v):
         return wait("deadline expired")
     if p["paused"]:
         return wait("paused")
+    window = s.get("test_window")
+    if window and (
+        window["batch"] != v["batch"]
+        or v.get("id") not in window["ids"]
+        or t >= window["until"]
+    ):
+        return wait("exclusive check")
     if s.get("updating", 0) > t:
         return wait("updating")
     if v["code_sha"] != digest(TEMPLATES.get(v["template"])):
@@ -425,6 +432,8 @@ def summary(s):
     return dict(
         policy=s["policy"],
         credits=s["credits"],
+        quota_project=s.get("quota_project"),
+        drive=s.get("archive", {}),
         forecast=forecast(s),
         inventory=s["inventory"],
         pools=s["pools"],

@@ -94,6 +94,7 @@ def storage(pool):
     from google.oauth2.credentials import Credentials
 
     with tx(True) as s:
+        check(s.get("gcp_until", 0) > now(), "Cloud grant expired")
         token = unseal(s["vault"]["gcp"])
     return storage.Client(
         project=pool["project"], credentials=Credentials(token)
@@ -136,7 +137,41 @@ def inventory():
     return records
 
 
+class Rejected(RuntimeError):
+    """Provider authoritatively declined the request before allocation."""
+
+
+def maintenance(props, spot):
+    machine = props.get("machineType", "").split("/")[-1]
+    if (
+        spot
+        or props.get("guestAccelerators")
+        or machine.startswith(("a2-", "a3-", "a4-", "g2-", "g4-"))
+    ):
+        return "TERMINATE"
+    return (
+        "MIGRATE"
+        if machine.startswith("e2-")
+        else props.get("scheduling", {}).get("onHostMaintenance", "MIGRATE")
+    )
+
+
 def provision(j, r, pool):
+    try:
+        return _provision(j, r, pool)
+    except requests.HTTPError as e:
+        if e.response.status_code in (400, 401, 403, 404, 412, 422, 429):
+            data = e.response.json().get("error", {})
+            reason = str(data.get("status", e.response.status_code))
+            if "onHostMaintenance" in data.get("message", ""):
+                reason = "incompatible maintenance policy"
+            raise Rejected(
+                "HTTP " + str(e.response.status_code) + " " + reason[:60]
+            ) from None
+        raise
+
+
+def _provision(j, r, pool):
     name = r["id"]
     kind = j["provider"]
     if kind == "colab":
@@ -169,6 +204,8 @@ def provision(j, r, pool):
     template = "projects/{project}/global/instanceTemplates/{name}".format(**pool)
     # Only boot-only, disposable templates are admitted. Results go to object storage.
     tp = gcp("GET", "https://compute.googleapis.com/compute/v1/" + template)
+    if not tp:
+        raise Rejected("template missing")
     props = tp["properties"]
     check(
         len(props["disks"]) == 1
@@ -181,7 +218,7 @@ def provision(j, r, pool):
         name=name,
         labels={"gcompute": name},
         scheduling=dict(
-            onHostMaintenance="TERMINATE",
+            onHostMaintenance=maintenance(props, pool["spot"]),
             automaticRestart=False,
             provisioningModel="SPOT" if pool["spot"] else "STANDARD",
             maxRunDuration={"seconds": str((j["max_minutes"] + 5) * 60)},
@@ -196,7 +233,35 @@ def provision(j, r, pool):
         ),
         json=cfg,
     )
-    return str(op["targetId"])
+    for _ in range(45):
+        if op.get("status") == "DONE":
+            break
+        time.sleep(2)
+        op = gcp("GET", url.rsplit("/", 1)[0] + "/operations/" + op["name"])
+    check(op.get("status") == "DONE", "creation unresolved")
+    if op.get("error"):
+        if gcp("GET", url + "/" + name) is None:
+            raise Rejected(str(op["error"]["errors"][0]["code"])[:80])
+        raise RuntimeError("VM status unclear")
+    vm = gcp("GET", url + "/" + name)
+    check(
+        vm and str(op["targetId"]) == vm["id"] and vm["labels"]["gcompute"] == name,
+        "VM identity mismatch",
+    )
+    boot = vm["disks"][0]
+    check(
+        boot["boot"] and boot["autoDelete"] and len(vm["disks"]) == 1, "disk identity"
+    )
+    disk_name = boot["source"].split("/")[-1]
+    disk = gcp("GET", url.rsplit("/", 1)[0] + "/disks/" + disk_name)
+    with tx() as s:
+        s["resources"][name].update(
+            boot_id=disk["id"],
+            boot_name=disk_name,
+            zone=pool["zone"],
+            project=pool["project"],
+        )
+    return vm["id"]
 
 
 def stop(r, pool):
@@ -206,19 +271,24 @@ def stop(r, pool):
         return colab("stop", r)
     if r["provider"] == "gce":
         url = base(pool) + "/" + r["id"]
+        disk_url = base(pool).rsplit("/", 1)[0] + "/disks/" + r["boot_name"]
         vm = gcp("GET", url)
         if vm is None:
-            return True
+            return gcp("GET", disk_url) is None
+        disk = gcp("GET", disk_url)
         check(
             vm["id"] == r["remote"]
             and vm["labels"]["gcompute"] == r["id"]
-            and len(vm["disks"]) == 1,
+            and len(vm["disks"]) == 1
+            and vm["disks"][0]["autoDelete"]
+            and vm["disks"][0]["source"].endswith("/disks/" + r["boot_name"])
+            and disk["id"] == r["boot_id"],
             "ownership changed",
         )
         gcp("DELETE", url, params={"requestId": str(uuid.uuid4())})
         for _ in range(12):
             time.sleep(5)
-            if gcp("GET", url) is None:
+            if gcp("GET", url) is None and gcp("GET", disk_url) is None:
                 return True
         return False
     return True
@@ -274,6 +344,14 @@ def poll(j, r, pool, stem):
             resp["lease"] == j["lease"] and resp["code_sha"] == j["code_sha"],
             "receipt mismatch",
         )
+        if j["provider"] == "run":
+            op = gcp("GET", "https://run.googleapis.com/v2/" + r["remote"])
+            if not op or not op.get("done"):
+                return None
+            if op.get("error"):
+                resp["error"] = "execution failed"
+            else:
+                resp["execution"] = op["response"]["name"]
         return resp
     if j["provider"] == "run":
         op = gcp("GET", "https://run.googleapis.com/v2/" + r["remote"])
