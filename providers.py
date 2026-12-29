@@ -1,0 +1,282 @@
+import os, json, time, subprocess, sys, uuid
+from pathlib import Path
+import requests
+from cryptography.fernet import Fernet
+from engine import tx, now, ROOT, TEMPLATES, check
+
+
+def seal(v):
+    return Fernet(os.environ["MASTER_KEY"]).encrypt(json.dumps(v).encode()).decode()
+
+
+def unseal(v):
+    return json.loads(Fernet(os.environ["MASTER_KEY"]).decrypt(v.encode()))
+
+
+def bind_colab(r, sealed):
+    return colab("adopt", r, sealed=sealed)
+
+
+def colab(op, r=None, sealed=None, **extra):
+    if sealed:
+        grant = unseal(sealed)
+    else:
+        with tx(True) as s:
+            grant = unseal(s["vault"]["colab"])
+    rid = (r or {}).get("id", "status")
+    home = Path("/tmp/gcompute") / rid
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = dict(
+        HOME=str(home),
+        PATH=os.environ["PATH"],
+        GOOGLE_GRANT=json.dumps(grant),
+        NO_COLOR="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    req = dict(op=op, **(r or {}), **extra)
+    p = subprocess.run(
+        [sys.executable, str(ROOT / "colab.py")],
+        cwd=home,
+        env=env,
+        input=json.dumps(req),
+        text=True,
+        capture_output=True,
+        timeout=extra.get("seconds", 60) + 45,
+    )
+    if p.returncode:
+        raise RuntimeError("Colab request unconfirmed")
+    return json.loads(p.stdout)
+
+
+def refresh():
+    c = colab("usage")
+    rows = colab("list")
+    with tx() as s:
+        c.update(at=now())
+        s["credits"]["cu"] = c
+        s["inventory"] = [dict(x, provider="colab", at=now()) for x in rows] + [
+            x for x in s["inventory"] if x["provider"] != "colab"
+        ]
+        s.pop("usage_error", None)
+    return c
+
+
+def gcp(method, url, **kw):
+    with tx(True) as s:
+        check(s.get("gcp_until", 0) > now(), "Cloud grant expired")
+        token = unseal(s["vault"]["gcp"])
+    res = requests.request(
+        method,
+        url,
+        headers={"Authorization": "Bearer " + token},
+        timeout=30,
+        allow_redirects=False,
+        **kw,
+    )
+    if res.status_code == 404 and method == "GET":
+        return None
+    res.raise_for_status()
+    return res.json()
+
+
+def base(pool):
+    return (
+        "https://compute.googleapis.com/compute/v1/projects/"
+        + pool["project"]
+        + "/zones/"
+        + pool["zone"]
+        + "/instances"
+    )
+
+
+def storage(pool):
+    from google.cloud import storage
+    from google.oauth2.credentials import Credentials
+
+    with tx(True) as s:
+        token = unseal(s["vault"]["gcp"])
+    return storage.Client(
+        project=pool["project"], credentials=Credentials(token)
+    ).bucket(pool["bucket"])
+
+
+def inventory():
+    with tx(True) as s:
+        pools = s["pools"]
+    records = []
+    for name, p in pools.items():
+        if p["provider"] != "gce":
+            continue
+        page = {}
+        while True:
+            data = gcp("GET", base(p), params=page)
+            for row in data.get("items", []):
+                records.append(
+                    dict(
+                        pool=name,
+                        provider="gce",
+                        remote=row["id"],
+                        name=row["name"],
+                        status=row["status"],
+                        at=now(),
+                        disks=[
+                            dict(
+                                source=d["source"].split("/")[-1],
+                                auto_delete=d["autoDelete"],
+                            )
+                            for d in row["disks"]
+                        ],
+                    )
+                )
+            if not data.get("nextPageToken"):
+                break
+            page = {"pageToken": data["nextPageToken"]}
+    with tx() as s:
+        s["inventory"] = [x for x in s["inventory"] if x["provider"] != "gce"] + records
+    return records
+
+
+def provision(j, r, pool):
+    name = r["id"]
+    kind = j["provider"]
+    if kind == "colab":
+        return colab("new", r)
+    if kind == "demo":
+        return name
+    if kind == "run":
+        url = "https://run.googleapis.com/v2/projects/{project}/locations/{zone}/jobs/{name}:run".format(
+            **pool
+        )
+        return gcp(
+            "POST",
+            url,
+            json={
+                "overrides": {
+                    "taskCount": 1,
+                    "timeout": str(j["max_minutes"] * 60) + "s",
+                    "containerOverrides": [
+                        {
+                            "env": [
+                                {"name": "GCOMPUTE_JOB", "value": j["lease"]},
+                                {"name": "GCOMPUTE_BUCKET", "value": pool["bucket"]},
+                            ]
+                        }
+                    ],
+                }
+            },
+        )["name"]
+    url = base(pool)
+    template = "projects/{project}/global/instanceTemplates/{name}".format(**pool)
+    # Only boot-only, disposable templates are admitted. Results go to object storage.
+    tp = gcp("GET", "https://compute.googleapis.com/compute/v1/" + template)
+    props = tp["properties"]
+    check(
+        len(props["disks"]) == 1
+        and props["disks"][0]["boot"]
+        and props["disks"][0]["autoDelete"]
+        and "initializeParams" in props["disks"][0],
+        "requires disposable boot-only template",
+    )
+    cfg = dict(
+        name=name,
+        labels={"gcompute": name},
+        scheduling=dict(
+            onHostMaintenance="TERMINATE",
+            automaticRestart=False,
+            provisioningModel="SPOT" if pool["spot"] else "STANDARD",
+            maxRunDuration={"seconds": str((j["max_minutes"] + 5) * 60)},
+            instanceTerminationAction="DELETE",
+        ),
+    )
+    op = gcp(
+        "POST",
+        url,
+        params=dict(
+            requestId=str(uuid.UUID(j["lease"])), sourceInstanceTemplate=template
+        ),
+        json=cfg,
+    )
+    return str(op["targetId"])
+
+
+def stop(r, pool):
+    if r.get("borrowed"):
+        return True
+    if r["provider"] == "colab":
+        return colab("stop", r)
+    if r["provider"] == "gce":
+        url = base(pool) + "/" + r["id"]
+        vm = gcp("GET", url)
+        if vm is None:
+            return True
+        check(
+            vm["id"] == r["remote"]
+            and vm["labels"]["gcompute"] == r["id"]
+            and len(vm["disks"]) == 1,
+            "ownership changed",
+        )
+        gcp("DELETE", url, params={"requestId": str(uuid.uuid4())})
+        for _ in range(12):
+            time.sleep(5)
+            if gcp("GET", url) is None:
+                return True
+        return False
+    return True
+
+
+def colab_code(j):
+    # No commands or code are taken from the MCP request.
+    return (
+        "import json, os, subprocess, shutil\n"
+        "vram=max([int(x) for x in subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'], text=True).split()] or [0]) if shutil.which('nvidia-smi') else 0\n"
+        "if vram < " + str(j["min_vram_gib"] * 1024) + ": raise RuntimeError('VRAM')\n"
+        "ctx={'params':json.loads("
+        + repr(json.dumps(j["params"]))
+        + "), 'job_id':"
+        + repr(j["id"])
+        + "}\n"
+        "exec(" + repr(TEMPLATES[j["template"]]) + ",ctx)\n"
+        "print('GCOMPUTE_RESULT '+json.dumps({'result':ctx['result'],'vram':vram/1024}))"
+    )
+
+
+def remote_request(j, r, pool):
+    bucket = storage(pool)
+    lane = "run" if j["provider"] == "run" else r["id"]
+    stem = "gcompute/" + lane + "/" + j["lease"]
+    data = {
+        k: j[k]
+        for k in (
+            "id",
+            "lease",
+            "params",
+            "template",
+            "code_sha",
+            "min_vram_gib",
+            "max_minutes",
+        )
+    }
+    data["expires"] = j["started"] + j["max_minutes"] * 60
+    bucket.blob(stem + ".request").upload_from_string(
+        json.dumps(data), if_generation_match=0, timeout=30
+    )
+    return stem
+
+
+def poll(j, r, pool, stem):
+    bucket = storage(pool)
+    blob = bucket.blob(stem + ".receipt")
+    if blob.exists():
+        blob.reload()
+        check(blob.size <= 65536, "oversize receipt")
+        resp = json.loads(blob.download_as_bytes(if_generation_match=blob.generation))
+        check(
+            resp["lease"] == j["lease"] and resp["code_sha"] == j["code_sha"],
+            "receipt mismatch",
+        )
+        return resp
+    if j["provider"] == "run":
+        op = gcp("GET", "https://run.googleapis.com/v2/" + r["remote"])
+        if op and "error" in op:
+            raise RuntimeError("Cloud Run failed")
+    return None

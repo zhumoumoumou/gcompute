@@ -1,0 +1,191 @@
+import os, secrets, json, logging
+from importlib.resources import files
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+import uvicorn
+from google_auth_oauthlib.flow import InstalledAppFlow
+from engine import init, tx, ROOT, now, event, check
+import providers as api
+from control import action
+import scheduler
+
+ORIGIN = "http://127.0.0.1:18792"
+SCOPES = [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/colaboratory",
+    "https://www.googleapis.com/auth/drive.file",
+]
+tickets = {}
+sessions = {}
+flows = {}
+
+
+@asynccontextmanager
+async def lifespan(app):
+    init()
+    (ROOT / "index.html").read_text()
+    os.makedirs("/tmp/gcompute", mode=0o700, exist_ok=True)
+    key = secrets.token_urlsafe(36)
+    with open("/tmp/gcompute/internal", "w") as f:
+        f.write(key)
+    app.state.key = key
+    scheduler.launch(scheduler.loop)
+    yield
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def guard(req: Request, next):
+    if (
+        req.headers.get("host") not in ("127.0.0.1:18792", "127.0.0.1:8080")
+        or req.headers.get("origin", ORIGIN) != ORIGIN
+    ):
+        return JSONResponse({"error": "origin"}, 403)
+    try:
+        res = await next(req)
+    except Exception as e:
+        logging.warning("request failed: %s", type(e).__name__)
+        return JSONResponse(
+            {"error": "request failed, check credentials and provider status"}, 502
+        )
+    res.headers.update(
+        {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        }
+    )
+    return res
+
+
+def local(req):
+    return req.client.host == "127.0.0.1" and secrets.compare_digest(
+        req.headers.get("x-internal", ""), app.state.key
+    )
+
+
+def browser(req):
+    return sessions.get(req.cookies.get("gc", ""), 0) > now()
+
+
+@app.get("/")
+def page():
+    return HTMLResponse((ROOT / "index.html").read_text())
+
+
+@app.get("/health")
+def health():
+    with tx(True):
+        return {"ok": True, "revision": os.getenv("REVISION", "local")}
+
+
+@app.post("/ticket")
+def ticket(req: Request):
+    if not local(req):
+        raise HTTPException(403)
+    for table in [sessions, tickets]:
+        for k in list(table):
+            if table.get(k, 0) < now():
+                table.pop(k, None)
+    value = secrets.token_urlsafe(32)
+    tickets[value] = now() + 60
+    return {"ticket": value}
+
+
+@app.post("/login")
+def login(req: Request, payload: dict):
+    if tickets.pop(payload.get("ticket", ""), 0) < now():
+        raise HTTPException(403)
+    key = secrets.token_urlsafe(32)
+    sessions[key] = now() + 28800
+    res = JSONResponse({"ok": True})
+    res.set_cookie("gc", key, httponly=True, samesite="lax", max_age=28800)
+    return res
+
+
+@app.post("/logout")
+def logout(req: Request):
+    if req.headers.get("x-gc") != "1":
+        raise HTTPException(403)
+    sessions.pop(req.cookies.get("gc", ""), None)
+    return {"ok": True}
+
+
+@app.post("/google")
+def google(req: Request):
+    if not browser(req) or req.headers.get("x-gc") != "1":
+        raise HTTPException(403)
+    with tx(True) as s:
+        check(
+            not any(
+                r["provider"] == "colab" and r["state"] != "released"
+                for r in s["resources"].values()
+            ),
+            "busy",
+        )
+    config = json.loads(files("colab_cli").joinpath("oauth_config.json").read_text())
+    flow = InstalledAppFlow.from_client_config(
+        config, SCOPES, autogenerate_code_verifier=True
+    )
+    flow.redirect_uri = ORIGIN + "/callback"
+    url, state = flow.authorization_url(access_type="offline", prompt="consent")
+    flows[req.cookies["gc"]] = (now() + 600, state, flow)
+    return {"url": url}
+
+
+@app.get("/callback")
+def callback(req: Request, state: str = "", code: str = ""):
+    if not browser(req):
+        raise HTTPException(403)
+    item = flows.pop(req.cookies["gc"], None)
+    if (
+        not item
+        or item[0] < now()
+        or not secrets.compare_digest(item[1], state)
+        or not code
+    ):
+        return RedirectResponse("/#denied")
+    flow = item[2]
+    flow.fetch_token(code=code)
+    cred = flow.credentials
+    check(cred.refresh_token and cred.has_scopes(SCOPES), "grant incomplete")
+    with tx() as s:
+        check(
+            not any(
+                r["provider"] == "colab" and r["state"] != "released"
+                for r in s["resources"].values()
+            ),
+            "busy",
+        )
+        s["vault"]["colab"] = api.seal(json.loads(cred.to_json()))
+        s["credits"].pop("cu", None)
+        s["inventory"] = [x for x in s["inventory"] if x["provider"] != "colab"]
+        event(s, "admin", "Google linked")
+    scheduler.launch(api.refresh)
+    return RedirectResponse("/#connected")
+
+
+@app.post("/api/{op}")
+def call(req: Request, op: str, payload: dict):
+    ssh = local(req)
+    user = browser(req) and req.headers.get("x-gc") == "1"
+    if not (ssh or user):
+        raise HTTPException(403)
+    try:
+        return action(op, payload, admin=user or (ssh and op == "cloud_login"))
+    except (ValueError, KeyError, TypeError) as e:
+        msg = (
+            str(e)
+            if type(e) is ValueError and len(str(e)) < 100
+            else "invalid arguments"
+        )
+        return JSONResponse({"error": msg}, 400)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8080, access_log=False)

@@ -1,0 +1,323 @@
+from engine import *
+import providers as api
+
+
+class Pool(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    provider: Literal["gce", "run"]
+    project: str = Field(pattern=r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+    zone: str = Field(pattern=r"^[a-z0-9-]{4,40}$")
+    name: str = Field(pattern=r"^[a-z0-9-]{1,63}$")
+    bucket: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{2,61}[a-z0-9]$")
+    device: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    vram: float = Field(ge=0, le=1024)
+    hourly: float = Field(gt=0)
+    overhead: float = Field(gt=0)
+    slots: int = Field(default=1, ge=1, le=8)
+    spot: bool = True
+
+
+def action(op, a, admin=False):
+    if op in ("archive", "check_archive"):
+        check(admin or op == "check_archive", "dashboard confirmation required")
+        from archive import run
+
+        return run(a["batch"], op == "archive")
+    if op == "refresh":
+        return api.refresh()
+    if op == "cloud_inventory":
+        return api.inventory()
+    if op == "adopt":
+        check(admin, "only via dashboard")
+        check(
+            a.get("confirmed") is True
+            and re.fullmatch("[A-Za-z0-9_-]{1,64}", a["batch"]),
+            "confirm exclusive use",
+        )
+        with tx() as s:
+            check(a["batch"] not in s["closed"], "closed")
+            x = next(
+                (
+                    x
+                    for x in s["inventory"]
+                    if x["remote"] == a["remote"] and x["provider"] == "colab"
+                ),
+                None,
+            )
+            check(x and now() - x["at"] < 120, "refresh inventory")
+            check(
+                not any(
+                    r.get("remote") == x["remote"] and r["state"] != "released"
+                    for r in s["resources"].values()
+                ),
+                "already bound",
+            )
+            r = dict(
+                id="gc-" + ident()[:16],
+                remote=x["remote"],
+                provider="colab",
+                batch=a["batch"],
+                pool="",
+                slots=1,
+                device=x["device"],
+                high_ram=x["shape"] != "STANDARD",
+                state="ready",
+                borrowed=True,
+                idle_since=now(),
+                created=now(),
+                protected=False,
+                drain=False,
+                until=now() + 3600,
+            )
+            api.bind_colab(r, s["vault"]["colab"])
+            s["resources"][r["id"]] = r
+            event(s, r["id"], "borrowed for " + a["batch"])
+            return r
+    if op == "reconcile":
+        check(admin, "admin required")
+        return reconcile(a["id"])
+    with tx(
+        op
+        in [
+            "snapshot",
+            "events",
+            "plan",
+            "job",
+            "verify",
+            "credits",
+            "usage",
+            "resources",
+            "profile",
+            "templates",
+        ]
+    ) as s:
+        if op == "snapshot":
+            return summary(s)
+        if op == "events":
+            return [
+                e
+                for e in s["events"]
+                if e["seq"] > a.get("after", 0)
+                and (not a.get("id") or e["subject"] == a["id"])
+            ][:100]
+        if op == "templates":
+            return dict(
+                templates={k: digest(v) for k, v in TEMPLATES.items()},
+                schema=Spec.model_json_schema(),
+            )
+        if op == "credits":
+            return dict(
+                credits=s["credits"],
+                forecast=forecast(s),
+                connected="colab" in s["vault"],
+                cloud_until=s.get("gcp_until", 0),
+            )
+        if op == "resources":
+            return dict(resources=summary(s)["resources"], discovered=s["inventory"])
+        if op == "plan":
+            return plan(s, spec(a))
+        if op == "submit":
+            return submit(s, a)
+        if op in ("usage", "profile"):
+            out = {}
+            for j in s["jobs"].values():
+                if a.get("batch") and a["batch"] != j["batch"]:
+                    continue
+                k = (
+                    "/".join(
+                        [
+                            j["provider"],
+                            j.get("device", "-"),
+                            j["template"],
+                            str(j["high_ram"]),
+                        ]
+                    )
+                    if op == "profile"
+                    else j["batch"]
+                )
+                v = out.setdefault(
+                    k,
+                    dict(
+                        attempts=0,
+                        success=0,
+                        runtime_seconds=0,
+                        cu_estimate=0,
+                        usd_reserved=0,
+                    ),
+                )
+                for row in j["history"] + [j]:
+                    if not row.get("started"):
+                        continue
+                    v["attempts"] += 1
+                    v["success"] += int(row["state"] == "succeeded")
+                    v["runtime_seconds"] += row.get("ended", now()) - row["started"]
+                    v["cu_estimate"] += row.get("estimated_cu", 0)
+                    if j["provider"] in ("gce", "run"):
+                        v["usd_reserved"] += j["max_usd"]
+            return out
+        if op in ("job", "cancel", "resume", "priority", "verify"):
+            j = s["jobs"][a["id"]]
+            if op == "job":
+                return dict(j, plan=plan(s, j) if j["state"] == "queued" else None)
+            if op == "verify":
+                return dict(
+                    id=j["id"],
+                    verified=j["state"] == "succeeded"
+                    and "result" in j
+                    and digest(j["result"]) == j.get("result_sha"),
+                    scope="stored result only",
+                    sha256=j.get("result_sha"),
+                )
+            if op == "cancel":
+                if j["state"] == "queued":
+                    j.update(state="cancelled", ended=now())
+                elif j["state"] in ("starting", "running"):
+                    j["state"] = "cancel_pending"
+            if op == "priority":
+                check(
+                    j["state"] == "queued"
+                    and type(a["value"]) is int
+                    and 0 <= a["value"] <= 9,
+                    "queued priority 0-9 required",
+                )
+                j["priority"] = a["value"]
+            if op == "resume":
+                check(
+                    j["state"] in ("failed", "cancelled")
+                    and j["batch"] not in s["closed"],
+                    "not retryable",
+                )
+                j["history"].append(
+                    {
+                        k: j.pop(k)
+                        for k in [
+                            "started",
+                            "ended",
+                            "resource",
+                            "lease",
+                            "state",
+                            "heartbeat",
+                            "result",
+                            "result_sha",
+                            "estimated_cu",
+                        ]
+                        if k in j
+                    }
+                )
+                j["state"] = "queued"
+            event(s, j["id"], op + " " + j["state"])
+            return j
+        if op == "close":
+            group = [j for j in s["jobs"].values() if j["batch"] == a["batch"]]
+            check(
+                group and all(j["state"] in FINAL for j in group),
+                "active or empty batch",
+            )
+            check(
+                all(
+                    j["state"] != "succeeded" or digest(j["result"]) == j["result_sha"]
+                    for j in group
+                ),
+                "receipt mismatch",
+            )
+            if a["batch"] not in s["closed"]:
+                s["closed"].append(a["batch"])
+            event(s, a["batch"], "closed, drain scheduled")
+            return {"closed": True}
+        if op in ("protect", "drain"):
+            r = s["resources"][a["id"]]
+            check(r["state"] in ("ready", "unknown"), "resource unavailable")
+            if op == "protect":
+                if not a["enabled"]:
+                    check(admin, "admin required to unprotect")
+                r["protected"] = bool(a["enabled"])
+            else:
+                r["drain"] = True
+            event(s, r["id"], op)
+            return r
+        check(admin, "dashboard admin required")
+        if op == "policy":
+            s["policy"] = Policy(**a).model_dump()
+        elif op == "next_grant":
+            check(int(a["at"]) > now(), "invalid date")
+            s["next_grant"] = int(a["at"])
+        elif op == "pool":
+            check(re.fullmatch("[a-z0-9-]{1,40}", a["id"]), "bad name")
+            check(
+                not any(
+                    r["pool"] == a["id"] and r["state"] != "released"
+                    for r in s["resources"].values()
+                ),
+                "pool busy",
+            )
+            s["pools"][a["id"]] = Pool(**a["config"]).model_dump()
+        elif op == "credit":
+            balance = float(a["balance"])
+            expires = int(a["expires"])
+            check(
+                0 < balance < 100000 and expires > now(),
+                "credit value or expiry invalid",
+            )
+            check(
+                not any(
+                    j["state"] in ACTIVE and j["provider"] in ("gce", "run")
+                    for j in s["jobs"].values()
+                ),
+                "Cloud active",
+            )
+            s["credits"]["usd"] = dict(
+                balance=balance, expires=expires, at=now(), source="operator confirmed"
+            )
+        elif op == "cloud_login":
+            s["vault"]["gcp"] = api.seal(a["token"])
+            s["gcp_until"] = int(a["expires"])
+        elif op == "disconnect":
+            check(
+                all(
+                    r["state"] == "released"
+                    for r in s["resources"].values()
+                    if r["provider"] != "demo"
+                ),
+                "release resources first",
+            )
+            s.update(vault={}, credits={}, inventory=[], gcp_until=0)
+        else:
+            raise ValueError("unknown operation")
+        event(s, "admin", op)
+        return {"ok": True}
+
+
+def reconcile(jid):
+    with tx(True) as s:
+        j = s["jobs"][jid]
+        r = s["resources"][j["resource"]]
+        check(j["state"] in ("unknown", "cancel_unconfirmed"), "not uncertain")
+        pool = s["pools"].get(r["pool"])
+    receipt = None
+    if j["provider"] == "colab":
+        api.refresh()
+        with tx(True) as s:
+            check(
+                r.get("remote")
+                and not any(x["remote"] == r["remote"] for x in s["inventory"]),
+                "session may still exist",
+            )
+    if j["provider"] in ("gce", "run"):
+        lane = "run" if j["provider"] == "run" else r["id"]
+        receipt = api.poll(j, r, pool, "gcompute/" + lane + "/" + j["lease"])
+        check(receipt is not None, "no verified receipt yet")
+    with tx() as s:
+        live = s["jobs"][jid]
+        check(live["lease"] == j["lease"] and live["state"] == j["state"], "changed")
+        complete(
+            s,
+            live,
+            "succeeded" if receipt and not receipt.get("error") else "failed",
+            receipt,
+        )
+        res = s["resources"][r["id"]]
+        if not refs(s, r["id"]):
+            res.update(
+                state="ready" if j["provider"] == "gce" else "released", drain=True
+            )
+        return live

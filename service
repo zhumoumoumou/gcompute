@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+umask 077
+if [ ! -e .state ]; then mkdir -m700 .state; fi
+[ ! -L .state ] && [ ! -L .state/env ] || exit 2
+if [ ! -f .state/env ]; then
+  [ "$1" = init ] || exit 3
+  python3 -c 'import secrets; print("GCOMPUTE_MASTER_KEY="+secrets.token_urlsafe(32)+"=");print("GCOMPUTE_DB_PASSWORD="+secrets.token_hex(32))' >.state/env
+fi
+if [ "$1" = init ]; then exit; fi
+if [ -z "${GCOMPUTE_IMAGE:-}" ] && [ -f .state/current ]; then GCOMPUTE_IMAGE="$(cat .state/current)"; fi
+exec sudo -n env GCOMPUTE_IMAGE="${GCOMPUTE_IMAGE:-gcompute-app:latest}" docker compose --env-file .state/env "$@"

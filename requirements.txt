@@ -1,0 +1,7 @@
+mcp==1.30.0
+fastapi>=0.116,<1
+psycopg[binary]>=3.2,<4
+google-colab-cli==0.8.1
+google-cloud-storage==3.5.0
+cryptography>=45
+google-auth-oauthlib

@@ -1,0 +1,38 @@
+name: gcompute
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${GCOMPUTE_DB_PASSWORD:?}
+      POSTGRES_DB: gcompute
+    volumes: [data:/var/lib/postgresql/data]
+    restart: unless-stopped
+    mem_limit: 320m
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres -d gcompute"]
+      interval: 4s
+      timeout: 3s
+      retries: 10
+    logging: &logs
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+  app:
+    build: .
+    image: ${GCOMPUTE_IMAGE:-gcompute-app:latest}
+    environment:
+      DB_PASSWORD: ${GCOMPUTE_DB_PASSWORD:?}
+      MASTER_KEY: ${GCOMPUTE_MASTER_KEY:?}
+    ports: ["127.0.0.1:18792:8080"]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=196m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 800m
+    cpus: 1.25
+    pids_limit: 160
+    logging: *logs
+volumes:
+  data: {}

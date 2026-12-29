@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gcompute · 计算调度</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#14223b;font:14px/1.6 system-ui,sans-serif}
+main{max-width:1200px;margin:auto;padding:24px}header,nav,.line{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+h1{letter-spacing:-1px;font-size:28px;margin:0}h1:before{content:'◈';color:#066f64;margin-right:9px}
+small,.muted{color:#60738c;font-size:13px}section,article{background:white;border:1px solid #dfe4eb;padding:20px;margin:16px 0;border-radius:14px;overflow:auto}
+h2{font-size:17px;margin:0 0 12px}button,input,select,textarea{background:white;color:inherit;border:1px solid #cad4df;border-radius:7px;padding:8px 11px;font:inherit}
+button{cursor:pointer;font-weight:550}button:hover{border-color:#007566;color:#007566}
+.primary,.primary:hover{background:#05665d;color:white;border-color:#05665d}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+article{margin:10px 0}b{display:block;font-size:25px;font-variant-numeric:tabular-nums}
+nav{justify-content:start;margin:12px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}
+td,th{text-align:left;padding:11px 8px;border-bottom:1px solid #e9ecf0}th{color:#60738c;font-size:12px}
+td button{padding:4px 8px;margin:2px}textarea{width:100%;font:13px/1.5 monospace;margin:8px auto}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}.ok{color:#067366}.warn{color:#aa4711}
+summary{cursor:pointer;font-weight:600;padding:8px 0}label{display:inline-flex;align-items:center;gap:6px;padding:6px}input[type=number]{width:95px}
+dialog{border:0;border-radius:12px;width:min(620px,94vw)}dialog::backdrop{background:#17293b80}
+#notice{position:sticky;top:5px;background:#fcf2df;border-radius:8px;padding:8px;z-index:2}#notice:empty{display:none}
+@media(max-width:750px){main{padding:12px}.cards{grid-template-columns:1fr 1fr;gap:6px}article{padding:12px;margin:3px 0}section{padding:12px}}
+</style>
+<main><header><h1>gcompute</h1><small id="status">正在连接 SSH 会话…</small></header>
+<div id="notice"></div>
+<div id="body" hidden>
+<nav><button class="primary" onclick="google()">连接 Google / Colab</button><button onclick="act('refresh')">刷新 CU</button><button onclick="act('cloud_inventory')">刷新 GCE</button><button onclick="show('profile')">性能记录</button><button onclick="show('usage')">批次用量</button><button onclick="logout()">退出</button></nav>
+<div id="cards" class="cards"></div>
+<section><div class="line"><h2>任务队列</h2><div><button onclick="toggle()">暂停 / 恢复调度</button> <button class="primary" onclick="demo()">模拟任务</button></div></div>
+<div id="jobs"></div>
+<details><summary>提交模板任务</summary><small>使用已安装模板。请勿填写密钥。默认只模拟。优先级 0–9，9 最高。</small>
+<textarea id="spec" rows="9">{"batch":"sample","key":"sample-1","provider":"demo","template":"health","priority":5,"params":{}}</textarea>
+<button onclick="show('templates')">查看参数</button> <button onclick="show('plan',parsed('spec'))">预估</button> <button class="primary" onclick="act('submit',parsed('spec'))">提交</button></details></section>
+<section><h2>计算资源</h2><div id="resources"></div><details><summary>发现的外部资源 · 默认保护</summary><pre id="inventory"></pre>
+<input placeholder="Colab remote" id="remote"><input placeholder="批次" id="batch">
+<button onclick="if(confirm('确认该会话归你管理、后台任务均已结束且允许独占执行？借用结束后不会代你停机。'))act('adopt',{remote:el('remote').value,batch:el('batch').value,confirmed:true})">借用空闲会话</button></details></section>
+<section><details><summary>预算预测与批次归档</summary>
+<pre id="forecast"></pre>下次 CU 发放 <input type="datetime-local" id="grant"> <button onclick="act('next_grant',{at:Math.floor(Date.parse(el('grant').value)/1000)})">登记</button>
+<p>关闭批次后无法再追加任务。归档仅上传结果回执，不包含外部大文件。</p>
+<input id="closeid" placeholder="批次名称"><button onclick="act('close',{batch:el('closeid').value})">关闭批次</button> <button onclick="show('archive',{batch:el('closeid').value})">归档回执至 Drive 并校验</button></details></section>
+<section><details><summary>调度策略和授权</summary>
+<p>开启创建后，任务还需显式选择 reuse_or_create。GCP 估算与账单存在偏差，无法保证零扣费。高内存和显存分别配置。</p>
+<div id="policy"></div><button onclick="savePolicy()">保存策略</button> <button onclick="act('disconnect')">清除本服务的 Google 授权</button>
+<p>Cloud 通过客户端 cloud 命令按需授权。核对赠金适用范围并扣除在途费用后，登记可用美元和到期时间。确认记录一小时后需要刷新。</p>
+<input id="usd" type="number" placeholder="美元"><input type="datetime-local" id="expires"> <button onclick="act('credit',{balance:+el('usd').value,expires:Math.floor(Date.parse(el('expires').value)/1000)})">登记</button>
+<details><summary>登记已批准的 GCE 实例模板或 Cloud Run Job</summary>
+<pre id="pools"></pre><input id="poolid" placeholder="资源池 ID"><textarea rows="5" id="pool">{"provider":"gce","project":"","zone":"","name":"","bucket":"","device":"L4","vram":24,"hourly":0,"overhead":0,"slots":1,"spot":true}</textarea>
+<button onclick="act('pool',{id:el('poolid').value,config:parsed('pool')})">保存资源池</button></details>
+</details></section>
+<section><h2>最近事件</h2><div id="events"></div></section></div>
+<dialog id="view"><button onclick="el('view').close()">关闭</button><pre id="detail"></pre></dialog></main>
+<script>
+const el=id=>document.getElementById(id), fmt=t=>t?new Date(t*1000).toLocaleString():'—', pretty=x=>JSON.stringify(x,null,2)
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const table=(headers,rows)=>rows.length?'<table><tr>'+headers.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</table>':'<small>暂无记录</small>'
+let state,interval
+function parsed(k){return JSON.parse(el(k).value)}
+window.onunhandledrejection=e=>el('notice').textContent=e.reason.message
+async function api(path,v={}){
+ const res=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-gc':'1'},body:JSON.stringify(v)})
+ const o=await res.json()
+ if(res.status===403){el('body').hidden=true;clearInterval(interval);throw Error('请重新运行客户端登录控制台。')}
+ if(!res.ok)throw Error(o.error||'操作失败')
+ return o
+}
+async function act(k,v={}){el('notice').textContent='';await api('/api/'+k,v);await refresh()}
+async function show(k,v={}){el('detail').textContent=pretty(await api('/api/'+k,v));el('view').showModal()}
+async function google(){location.assign((await api('/google')).url)}
+async function logout(){await api('/logout');location.reload()}
+function toggle(){return act('policy',{...state.policy,paused:!state.policy.paused}).then(()=>policy(state.policy))}
+function demo(){return act('submit',{batch:'preview',key:'preview-'+Date.now(),params:{duration:8}})}
+function policy(p){
+ const keys={paused:'暂停',allow_create:'允许新建',cloud_enabled:'允许 GCP',allow_background:'候补队列',max_parallel:'总并行数',max_colab:'Colab 上限',idle_seconds:'闲置秒数',reserve_cu:'保留 CU',background_floor:'候补保留 CU'}
+ el('policy').innerHTML=Object.entries(p).map(([k,v])=>'<label>'+esc(keys[k])+' <input id="p_'+k+'" '+(typeof v==='boolean'?'type="checkbox" '+(v?'checked':''):'type="number" value="'+esc(v)+'"')+'></label>').join('')
+}
+function savePolicy(){const p={...state.policy};for(let k in p){let x=el('p_'+k);p[k]=x.type==='checkbox'?x.checked:+x.value}return act('policy',p)}
+function btn(k,id,label,extra=''){return '<button onclick="act(\''+k+'\',{id:\''+id+'\''+extra+'})">'+label+'</button>'}
+async function refresh(){
+ let s=await api('/api/snapshot');if(!state)policy(s.policy);state=s;el('body').hidden=false
+ let c=s.credits.cu,u=s.credits.usd
+ el('status').textContent=(s.colab_connected?'已授权 Colab':'待连接 Google')+' · '+(s.policy.paused?'调度已暂停':'调度中')+' · '+new Date().toLocaleTimeString()
+ const cards=[['Colab 余额',c?.balance?.toFixed(2)??'—',c?fmt(c.at):'等待账户读数'],['CU / 小时',c?.rate?.toFixed(2)??'—',c?.rate?'预计 '+(c.balance/c.rate).toFixed(1)+' 小时':'账户合计'],['Cloud 可用预算',u?'$'+u.balance.toFixed(2):'—',s.gcp_until>Date.now()/1000?'授权至 '+fmt(s.gcp_until):'Cloud 尚未授权'],['运行 / 排队',s.jobs.filter(j=>['running','starting'].includes(j.state)).length+' / '+s.jobs.filter(j=>j.state==='queued').length,'并行上限 '+s.policy.max_parallel]]
+ el('cards').innerHTML=cards.map(([k,v,n])=>'<article><small>'+k+'</small><b>'+v+'</b><small>'+n+'</small></article>').join('')
+ el('jobs').innerHTML=table(['任务 / 批次','执行端','状态','原因 / 资源','操作'],s.jobs.slice(0,100).map(j=>[esc(j.key)+'<br><small>'+esc(j.batch)+'</small>',esc(j.provider)+' · '+esc(j.device||j.template),esc(j.state),esc(j.plan?.reason||j.resource||'—'),
+ '<button onclick="show(\'job\',{id:\''+j.id+'\'})">详情</button>'+(['queued','starting','running'].includes(j.state)?btn('cancel',j.id,'取消'):['failed','cancelled'].includes(j.state)?btn('resume',j.id,'重试'):['unknown','cancel_unconfirmed'].includes(j.state)?btn('reconcile',j.id,'对账'):'')]))
+ el('resources').innerHTML=table(['实例','类型','状态','引用','操作'],s.resources.filter(r=>r.state!=='released').map(r=>[esc(r.id),esc(r.provider+' / '+r.device),esc(r.state)+(r.drain?' · 退出中':''),r.refs,btn('protect',r.id,r.protected?'解除保护':'保护',',enabled:'+!r.protected)+btn('drain',r.id,'排空')]))
+ el('inventory').textContent=pretty(s.inventory);el('pools').textContent=pretty(s.pools)
+ el('forecast').textContent=pretty(s.forecast)
+ el('events').innerHTML=table(['时间','对象','事件'],s.events.slice(-12).reverse().map(e=>[fmt(e.at),esc(e.subject.slice(0,18)),esc(e.message)]))
+}
+async function start(){
+ const hash=location.hash;history.replaceState(null,'','/')
+ if(hash.startsWith('#ticket='))await api('/login',{ticket:hash.slice(8)})
+ if(hash==='#denied')el('notice').textContent='授权未完成，请重试。'
+ await refresh();interval=setInterval(refresh,5000)
+}
+start()
+</script>

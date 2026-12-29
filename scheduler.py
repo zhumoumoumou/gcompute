@@ -1,0 +1,216 @@
+import time, threading, logging, queue
+from engine import *
+import providers as api
+
+log = logging.getLogger("gcompute")
+
+
+def launch(fn, *args):
+    t = threading.Thread(target=fn, args=args, daemon=True)
+    t.start()
+    return t
+
+
+def finish(j, state, receipt=None):
+    with tx() as s:
+        live = s["jobs"][j["id"]]
+        if live["lease"] != j["lease"] or live["state"] in FINAL:
+            return
+        if receipt is not None:
+            check(len(json.dumps(receipt, allow_nan=False)) <= 65536, "oversize result")
+            if "vram" in receipt:
+                s["resources"][live["resource"]]["vram"] = receipt["vram"]
+        if live["state"] == "cancel_pending" and state == "succeeded":
+            state = "cancelled"
+        complete(s, live, state, receipt)
+
+
+def execute(j):
+    rid = j["resource"]
+    kind = j["provider"]
+    with tx(True) as s:
+        r = s["resources"][rid]
+        pool = s["pools"].get(r["pool"], {})
+    try:
+        if not r.get("remote"):
+            remote = api.provision(j, r, pool)
+            with tx() as s:
+                r = s["resources"][rid]
+                r.update(
+                    remote=remote,
+                    state="ready",
+                    expires=j["started"] + (j["max_minutes"] + 5) * 60,
+                )
+                event(s, rid, "allocated")
+        with tx() as s:
+            live = s["jobs"][j["id"]]
+            if live["state"] == "cancel_pending":
+                complete(s, live, "cancelled")
+                return
+            live["state"] = "running"
+            event(s, j["id"], "running")
+        seconds = j["max_minutes"] * 60
+        end = min(j["started"] + seconds, j["deadline"] or 2**40)
+        if kind == "colab":
+            c = api.refresh()
+            if (
+                c["rate"] * (end - now() + s["policy"]["idle_seconds"]) / 3600
+                > j["max_cu"]
+                or c["balance"] < j["max_cu"]
+            ):
+                finish(j, "failed")
+                return
+        q = queue.Queue()
+
+        def worker():
+            try:
+                if kind == "demo":
+                    time.sleep(min(15, max(1, int(j["params"].get("duration", 3)))))
+                    q.put(
+                        dict(
+                            result={"simulated": True, "input_sha": digest(j["params"])}
+                        )
+                    )
+                elif kind == "colab":
+                    q.put(api.colab("exec", r, code=api.colab_code(j), seconds=seconds))
+                else:
+                    stem = api.remote_request(j, r, pool)
+                    while now() < end:
+                        result = api.poll(j, r, pool, stem)
+                        if result is not None:
+                            q.put(result)
+                            return
+                        time.sleep(6)
+            except Exception:
+                q.put(None)
+
+        launch(worker)
+        while True:
+            with tx() as s:
+                live = s["jobs"][j["id"]]
+                if live["lease"] != j["lease"] or live["state"] in FINAL:
+                    return
+                live["heartbeat"] = now()
+                if kind == "colab":
+                    c = s["credits"]["cu"]
+                    live["estimated_cu"] = round(
+                        c["rate"] * (now() - j["started"]) / 3600, 5
+                    )
+                    if (
+                        live["estimated_cu"] >= j["max_cu"]
+                        or c["balance"] <= s["policy"]["reserve_cu"]
+                        or now() - c["at"] > 180
+                    ):
+                        live["state"] = "cancel_pending"
+                abort = live["state"] == "cancel_pending" or now() >= end
+                protected = s["resources"][rid].get("protected")
+            if abort:
+                if kind == "demo":
+                    ok = True
+                elif kind == "colab" and not protected and not r.get("borrowed"):
+                    ok = api.stop(r, pool)
+                    if ok:
+                        with tx() as s:
+                            s["resources"][rid]["state"] = "released"
+                elif kind in ("run", "gce"):
+                    lane = "run" if kind == "run" else rid
+                    api.storage(pool).blob(
+                        "gcompute/" + lane + "/" + j["lease"] + ".cancel"
+                    ).upload_from_string("cancel")
+                    ok = False
+                else:
+                    ok = False
+                finish(j, "cancelled" if ok else "cancel_unconfirmed")
+                return
+            try:
+                receipt = q.get(timeout=1)
+            except queue.Empty:
+                continue
+            if receipt is None:
+                raise RuntimeError("provider result unavailable")
+            with tx() as s:
+                s["resources"][rid]["cache_key"] = j["cache_key"]
+            finish(j, "failed" if receipt.get("error") else "succeeded", receipt)
+            return
+    except Exception as e:
+        with tx() as s:
+            event(s, j["id"], "provider uncertainty: " + type(e).__name__)
+            if kind == "colab":
+                s.setdefault("cooldown", {})[j["device"]] = now() + 180
+        finish(j, "unknown")
+
+
+def release(r, pool):
+    try:
+        ok = api.stop(r, pool)
+    except Exception:
+        ok = False
+    with tx() as s:
+        s["resources"][r["id"]]["state"] = "released" if ok else "unknown"
+        event(s, r["id"], "released" if ok else "release unconfirmed")
+
+
+def tick():
+    todo = []
+    with tx() as s:
+        for j in s["jobs"].values():
+            if j["state"] == "queued" and j["deadline"] and now() >= j["deadline"]:
+                j.update(state="cancelled", ended=now())
+                event(s, j["id"], "deadline expired")
+            if (
+                j["state"] in {"starting", "running", "cancel_pending"}
+                and now() - j["heartbeat"] > 240
+            ):
+                complete(s, j, "unknown")
+        for r in s["resources"].values():
+            if r["state"] != "ready" or refs(s, r["id"]) or r["protected"]:
+                continue
+            if (
+                r["drain"]
+                or now() >= r.get("until", 2**40)
+                or now() - r.get("idle_since", now()) >= s["policy"]["idle_seconds"]
+                or r["batch"] in s["closed"]
+            ):
+                r["state"] = "stopping"
+                todo.append((r, s["pools"].get(r["pool"], {})))
+        pending = reserve(s)
+    for pair in todo:
+        launch(release, *pair)
+    if pending:
+        launch(execute, pending)
+
+
+def watch():
+    while True:
+        try:
+            with tx(True) as s:
+                connected = "colab" in s["vault"]
+                has_work = any(
+                    j["provider"] == "colab" and j["state"] not in FINAL
+                    for j in s["jobs"].values()
+                )
+            if connected and has_work:
+                api.refresh()
+        except Exception:
+            with tx() as s:
+                event(s, "colab", "usage unavailable")
+        time.sleep(60)
+
+
+def loop():
+    with tx() as s:
+        for j in s["jobs"].values():
+            if j["state"] in ACTIVE:
+                complete(s, j, "unknown")
+        for r in s["resources"].values():
+            if r["state"] == "stopping":
+                r["state"] = "unknown"
+            if r["provider"] == "colab" and r["state"] == "ready":
+                r["drain"] = True
+    launch(watch)
+    while True:
+        try:
+            tick()
+        except Exception as e:
+            log.error("tick %s", type(e).__name__)
+        time.sleep(2)
