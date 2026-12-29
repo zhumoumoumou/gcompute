@@ -6,6 +6,8 @@ const $ = (id) => document.getElementById(id),
       (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
     );
 const icons = {
+  machines: "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6",
+  costs: "M5 3h14v18l-3-2-4 2-4-2-3 2ZM9 8h6M9 12h6M9 16h2",
   home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   jobs: "M9 5h12M9 12h12M9 19h12 M3 5h1M3 12h1M3 19h1",
   resources: "M3 4h18v6H3zM3 14h18v6H3zM6 7h2m-2 10h2",
@@ -36,9 +38,11 @@ const ico = (k) =>
 const pages = {
   home: ["算力概览", "查看任务运行状态与算力使用情况"],
   jobs: ["任务队列", "跟踪执行进度、依赖关系与失败重试"],
+  machines: ["机器查询", "查看实际使用记录，按需查询云端实例、机型和配额"],
   resources: ["计算实例", "查看实例占用、租约引用和保护状态"],
   pools: ["资源池", "登记已有的 GCE 实例模板与 Cloud Run 作业"],
   credits: ["额度与用量", "分别管理 Colab 计算单元和 Google Cloud 预算"],
+  costs: ["费用归因", "按批次和执行尝试核对预留、估算与已导入账单"],
   archives: ["批次归档", "核对每批任务的交付文件与 Drive 回执"],
   events: ["事件日志", "按时间回溯调度决策与执行记录"],
   settings: ["系统设置", "管理授权、资源限制与调度策略"],
@@ -60,6 +64,11 @@ const statuses = {
   released: ["已释放", ""],
 };
 const reasons = {
+  "pinned resource unavailable": "指定实例当前不可用，不替换或新建",
+  "pinned hardware mismatch": "指定实例与本次硬件要求不符",
+  "select a connected project": "请先通过 cloud.cmd 授权并选择已连接的项目",
+  "invalid cloud location": "请检查区域或可用区名称",
+  "conflicting line_id": "账单行编号与已有记录冲突",
   "Cloud disabled": "未开启 GCP 调度",
   "approved pool required": "请选择有效资源池",
   "Cloud budget": "预留预算不足",
@@ -360,12 +369,306 @@ const labels = {
   reserve_cu: "预留 CU",
   background_floor: "候补任务保留 CU",
 };
+let machineView = "used",
+  machineData = [],
+  machineOffset = 0,
+  billPreview = null,
+  reportData = null;
+const views = {
+  used: "使用记录",
+  live: "实时实例",
+  pools: "已登记池",
+  types: "GCE 机型",
+  accelerators: "加速器",
+  zones: "可用区",
+  quotas: "区域配额",
+  reference: "价格参考",
+};
+const rate = (x) => (x == null ? "—" : "$" + Number(x).toFixed(6).replace(/0+$/, "").replace(/\.$/, ""));
+const safeNum = (x) => (x == null ? "—" : esc(x));
+function directory() {
+  const v = machineView;
+  return `<section class="panel datapanel directory"><div class="filters switches">${Object.entries(views)
+    .map(([k, t]) => btn("machineView", t, k, k === v ? "selected" : "link"))
+    .join("")}</div>
+ <div class="filters">${v === "used" ? select("mProvider", "执行端", { "": "全部真实记录", ...names }) + select("mState", "调度记录", { "": "全部状态", ready: "就绪", starting: "启动中", released: "已释放", unknown: "待确认", stopping: "释放中" }) : v === "live" ? select("mProvider", "执行端", { colab: "Colab", gce: "GCE" }) : ""}
+ ${["types", "accelerators", "quotas", "live", "zones"].includes(v) ? field("mProject", "已连接的 GCP 项目", "", "text", "默认项目") : ""}
+ ${["types", "accelerators", "live"].includes(v) ? field("mZone", v !== "live" ? "可用区" : "可用区（选填）", v !== "live" ? "us-central1-a" : "", "text", "全部可用区") : v === "quotas" ? field("mRegion", "区域", "us-central1") : ""}
+ ${field("mQ", "关键字", "", "search", v === "used" ? "实例、批次、任务或设备" : "名称或规格")}
+ ${prime("lookup", "查询", "machines")}</div>
+ <div class="queryNote" id="mNote"></div><div id="machinesTable"></div></section>
+ <div class="twocol">${panel("Colab 额度", pair({ 上次读取: date(s.credits.cu?.at), 余额: s.credits.cu ? s.credits.cu.balance.toFixed(2) + " CU" : "—", 预留后可用: s.forecast.available ? s.forecast.spare.toFixed(2) + " CU" : "—", 实时性: s.credits.cu && now() - s.credits.cu.at <= 150 ? "近期读数" : "需刷新" }), link("refresh", "刷新"))}
+ ${panel("Cloud 预算", pair({ 可用预算: rate(s.credits.usd?.balance), 确认时间: date(s.credits.usd?.at), 授权状态: s.gcp_until > now() ? "有效" : "未连接或已过期", 创建权限: s.policy.cloud_enabled && s.policy.allow_create ? "允许申请" : "关闭" }), '<a href="#credits">管理预算</a>')}</div>`;
+}
+function machineArgs() {
+  const view = machineView,
+    args = { view, q: val("mQ"), offset: machineOffset, limit: 30 };
+  if ($("mProvider")) args.provider = val("mProvider");
+  if ($("mState")) args.state = val("mState");
+  if ($("mZone")) args.zone = val("mZone");
+  if ($("mRegion")) args.region = val("mRegion");
+  if ($("mProject")) args.project = val("mProject");
+  return args;
+}
+function sourceNote() {
+  const v = machineView;
+  if (v === "live") {
+    const colab = val("mProvider") === "colab";
+    for (const key of ["mProject", "mZone"]) $(key).parentNode.hidden = colab;
+  }
+  $("mNote").textContent = {
+    used: "显示调度历史，包括未成功分配的尝试。当前能否复用还需核对批次与任务条件。",
+    live: "仅向提供方读取实例。查询不会接管、开机或停止资源。",
+    accelerators: "列出可用区支持的加速器类型，不代表可申请数量。",
+    types: "按可用区查询支持的机型。目录不代表当前有库存。",
+    pools: "以下配置和费率由管理员登记。",
+    zones: "按项目查询可用区状态。",
+    quotas: "配额余量与现货供应无关。",
+    reference: "美国爱荷华州 us-central1 · 2026-12-29 参考价（USD/小时）。不含额外存储或网络费用。",
+  }[v];
+}
+let machineSeq = 0;
+async function lookup(offset = 0) {
+  const seq = ++machineSeq,
+    v = machineView;
+  machineOffset = offset;
+  const args = machineArgs();
+  const op =
+    {
+      live: "machine_live",
+      types: "machine_types",
+      accelerators: "machine_accelerators",
+      zones: "machine_zones",
+      quotas: "machine_quotas",
+    }[v] || "machines";
+  $("machinesTable").innerHTML = empty("正在查询…");
+  let res;
+  try {
+    res = await api("/api/" + op, args);
+  } catch (e) {
+    if (seq === machineSeq && $("machinesTable")) $("machinesTable").innerHTML = empty(reason(e.message));
+    return;
+  }
+  if (seq !== machineSeq || v !== machineView || !$("machinesTable")) return;
+  machineData = res.rows;
+  const h = {
+    used: ["实例 / 批次", "执行端", "设备", "尝试", "累计任务耗时", "引用", "状态", "操作"],
+    pools: ["资源池", "类型", "位置", "设备", "显存 GiB", "小时价", "操作"],
+    live: ["执行端", "标识", "可用区", "规格", "状态", "操作"],
+    types: ["机型", "vCPU", "内存 GiB", "加速器", "每卡显存 GB", "操作"],
+    accelerators: ["可用区", "加速器", "说明", "每台数量上限"],
+    zones: ["区域", "可用区", "状态"],
+    quotas: ["区域", "指标", "已用", "上限"],
+    reference: ["机型", "vCPU", "内存 GiB", "GPU", "单设备显存 GB", "按需", "Spot"],
+  }[v];
+  const rows = machineData.map((r, i) => {
+    const detail = link("machineDetail", "详情", i);
+    switch (v) {
+      case "used":
+        return [
+          `<span class="name">${esc(r.id)}</span><small>${esc(r.batch)}</small>`,
+          provider(r.provider),
+          esc(r.device) + (r.vram ? " · " + esc(r.vram) + " GiB" : ""),
+          r.attempts.length,
+          r.attempt_seconds + " s",
+          r.refs,
+          r.confirmed ? badge(r.state) : tag("未确认分配", "waiting"),
+          detail + (r.accepting ? link("pin", "指定", i) : ""),
+        ];
+      case "live":
+        return [
+          provider(r.provider),
+          esc(r.name || r.remote),
+          esc(r.zone || "—"),
+          esc(r.machine_type || r.device),
+          esc(r.status || "已分配"),
+          detail,
+        ];
+      case "pools":
+        return [
+          esc(r.pool),
+          provider(r.provider),
+          esc(r.zone),
+          esc(r.device),
+          esc(r.vram),
+          rate(r.hourly),
+          detail + link("usepool", "使用", i),
+        ];
+      case "types":
+        return [
+          esc(r.machine_type),
+          esc(r.vcpu),
+          esc(r.ram_gib),
+          esc(r.accelerators.map((x) => x.type + " × " + x.count).join(", ") || r.gpu || "—"),
+          safeNum(r.vram_per_device_gb),
+          detail,
+        ];
+      case "accelerators":
+        return [esc(r.zone), esc(r.accelerator), esc(r.description), safeNum(r.maximum_cards)];
+      case "zones":
+        return [esc(r.region), esc(r.zone), esc(r.status)];
+      case "quotas":
+        return [esc(r.region), esc(r.metric), esc(r.usage), esc(r.limit)];
+      case "reference":
+        return [
+          esc(r.machine_type),
+          r.vcpu,
+          r.ram_gib,
+          esc(r.gpu) + " × " + r.gpu_share,
+          r.vram_per_device_gb,
+          rate(r.on_demand_usd_h),
+          rate(r.spot_usd_h),
+        ];
+    }
+  });
+  $("machinesTable").innerHTML =
+    table(h, rows, "没有匹配的记录") +
+    `<div class="pager"><small>共 ${res.total} 条 · ${date(res.observed_at)}${res.warnings?.length ? " · 部分区域不可用" : ""}</small>${machineOffset ? link("machinePrev", "上一页") : ""}${res.next_offset != null ? link("machineNext", "下一页") : ""}${v === "reference" ? '<a href="https://cloud.google.com/products/compute/pricing/accelerator-optimized" target="_blank" rel="noopener">官方价目 ↗</a>' : ""}</div>`;
+}
+function machineStart() {
+  machineSeq++;
+  sourceNote();
+  if (["used", "pools", "reference"].includes(machineView)) lookup().catch(failure);
+  else $("machinesTable").innerHTML = empty("选择查询范围，点击「查询」读取云端数据");
+}
+function chooseMachine(i, pin) {
+  const r = machineData[i];
+  formJob();
+  $("backend").value = r.provider;
+  jobOpts();
+  if ($("pool")) $("pool").value = r.pool;
+  if (pin) {
+    $("batch").value = r.batch;
+    if ($("devices")) {
+      $("devices").value = r.device;
+      $("high_ram").checked = r.high_ram;
+    }
+    if ($("pin")) $("pin").value = r.id;
+    if ($("mode")) {
+      $("mode").value = "reuse_only";
+      $("mode").disabled = true;
+    }
+  }
+}
+const catNames = {
+  cpu: "CPU",
+  ram: "系统内存",
+  gpu: "GPU",
+  network: "网络",
+  storage: "存储",
+  other: "其他",
+};
+function costPage() {
+  return `<div class="panel filters">${select("billBatch", "批次", { "": "全部批次", ...Object.fromEntries([...new Set(s.jobs.map((x) => x.batch))].map((b) => [b, b])) })}${field("billRid", "实例 ID", "", "text", "可选")}${btn("readCosts", "查询", "", "primary", "refresh")}</div><div id="billBody"></div>`;
+}
+async function loadCosts() {
+  const data = await api("/api/costs", { batch: val("billBatch"), resource_id: val("billRid") });
+  if (!$("billBody")) return;
+  reportData = data;
+  const t = data.totals;
+  let cards = `<div class="stats">${stat("credits", "账单原价", rate(t.gross_usd), "", t.lines + " 条已导入明细", "#fff", "#fff", true)}
+ ${stat("check", "已抵扣", rate(t.credit_usd), "", "按导入折抵记录", "#119f8f", "#dff7f3")}
+ ${stat("costs", "账单净额", rate(t.net_usd), "", "不含未导入的费用", "#327ae6", "#eaf3ff")}
+ ${stat("bolt", "Colab 估算", data.estimated_cu == null ? "—" : Number(data.estimated_cu.toFixed(4)), "CU", data.missing_cu ? "缺少 " + data.missing_cu + " 次读数" : "单独计量，不折算为美元", "#7754e5", "#f0eaff")}</div>`;
+  const groups = table(
+    ["批次", "原价", "抵扣", "净额", "共享明细"],
+    data.batches.map((b) => [
+      esc(b.batch || "待匹配"),
+      rate(b.gross_usd),
+      rate(b.credit_usd),
+      rate(b.net_usd),
+      b.shared,
+    ]),
+  );
+  const rows = table(
+    ["任务 / 批次", "执行端", "尝试", "用时", "预留 USD", "估算 USD", "净额 USD", "估算 CU", "操作"],
+    data.attempts.map((x, i) => [
+      esc(x.key) + "<small>" + esc(x.batch) + "</small>",
+      provider(x.provider),
+      "#" + x.attempt,
+      x.elapsed_s + " s",
+      rate(x.reserved_usd),
+      rate(x.estimate_usd),
+      rate(x.net_usd),
+      safeNum(x.estimated_cu),
+      link("costDetail", "明细", i),
+    ]),
+  );
+  $("billBody").innerHTML =
+    cards +
+    `<div class="twocol">${panel("按费用项汇总", t.lines ? pair(Object.fromEntries(Object.entries(t.category_usd).map(([k, v]) => [catNames[k], rate(v)]))) : empty("尚无对应账单，未入账金额显示为 —"))}${panel("预留与归属", pair({ 累计预留上限: rate(data.reserved_usd), 共享账单行: t.shared, 未匹配账单行: t.unassigned }) + '<p style="margin-top:14px">预留上限不代表实付。共享费用只记一次，不重复分到多个任务。</p>')}</div>` +
+    panel("批次费用", groups, "", "datapanel") +
+    panel("任务与重试", rows, "<small>仅含真实执行尝试</small>", "datapanel") +
+    (data.pending.length
+      ? panel(
+          "共享与未匹配",
+          table(
+            ["账单行", "资源", "费用项", "归属", "净额"],
+            data.pending.map((x) => [
+              esc(x.line_id),
+              esc(x.resource_id || "—"),
+              catNames[x.category],
+              esc(x.batch || "待匹配"),
+              rate(x.net_usd),
+            ]),
+          ),
+          "",
+          "datapanel",
+        )
+      : "");
+}
+function importDialog() {
+  billPreview = null;
+  modal(
+    "导入费用明细",
+    `<p>仅接受 USD。每行提供唯一编号、费用项、原价和正数抵扣额。可按实例 ID 或任务 ID 与尝试号匹配。留空则计入待匹配。</p>
+ <p>费用项为 cpu、ram、gpu、network、storage、other。不会改变可用额度。</p>
+ <input type="file" id="csvfile" accept=".csv,text/csv">
+ <textarea rows="7" id="billInput">line_id,category,cost_usd,credit_usd,resource_id,job_id,attempt
+</textarea><div id="billPreview"></div>${actions(btn("billPreview", "预览"), prime("billCommit", "确认导入"))}`,
+  );
+  $("csvfile").onchange = async (e) => {
+    const f = e.target.files[0];
+    if (f) {
+      if (f.size > 512000) return failure(Error("请分批导入，每批最多 500 KB"));
+      $("billInput").value = await f.text();
+      billPreview = null;
+      $("billPreview").innerHTML = "";
+    }
+  };
+}
+async function billOp(commit) {
+  const rows = val("billInput");
+  if (commit && (!billPreview || billPreview.rows !== rows)) throw Error("请先预览当前文件");
+  const v = await api(commit ? "/api/bill_import" : "/api/bill_preview", {
+    rows,
+    preview: billPreview?.token,
+  });
+  if (commit) {
+    dismiss();
+    toast("已导入 " + v.added + " 条费用明细");
+    return loadCosts();
+  }
+  billPreview = { rows, token: v.preview };
+  $("billPreview").innerHTML = pair({
+    新增行: v.added,
+    跳过重复: v.duplicate,
+    共享行: v.shared,
+    待匹配行: v.unassigned,
+    新增净额: rate(v.net_usd),
+  });
+}
+
 function view() {
   const cu = s.credits.cu,
     f = s.forecast,
     u = s.credits.usd,
     cloud = s.gcp_until > now();
   switch (route) {
+    case "machines":
+      return directory();
+    case "costs":
+      return costPage();
     case "home":
       return (
         stats() +
@@ -559,12 +862,16 @@ function render() {
           "hideSm",
           s.policy.paused ? "play" : "pause",
         ) + prime("new", "新建任务", "plus"),
+      machines: prime("new", "新建任务", "plus"),
+      costs: prime("import", "导入账单", "plus"),
       jobs: btn("demo", "模拟运行") + prime("new", "新建任务", "plus"),
       pools: prime("pool", "登记资源池", "plus"),
       resources: btn("refresh", "刷新 Colab") + btn("cloud_inventory", "刷新 GCE"),
       credits: btn("sync", "刷新面板", "", "", "refresh"),
     }[route] || "";
   $("content").innerHTML = view();
+  if (route === "machines") machineStart();
+  if (route === "costs") loadCosts().catch(failure);
   draw();
 }
 async function refresh(force = false) {
@@ -572,7 +879,7 @@ async function refresh(force = false) {
   refreshing = true;
   try {
     const data = await api("/api/snapshot");
-    if (!force && s && ["settings", "archives"].includes(route)) return;
+    if (!force && s && ["settings", "archives", "machines", "costs"].includes(route)) return;
     if (
       !force &&
       s &&
@@ -621,7 +928,7 @@ function formJob() {
  <div class="formgrid" id="jobOpts"></div>
  <div class="formgrid">${numField("priority", "优先级 · 0–9", 5)}${numField("minutes", "最长运行时间（分钟）", 10)}</div>
  <label>模板参数 · JSON<textarea id="params" rows="3">{}</textarea></label>
- <details><summary>依赖、模型缓存和调度偏好</summary><div class="formgrid">${field("cache", "缓存键")}${field("minmem", "最低显存 GiB", 0, "number")}${field("deps", "同批前置任务 ID，用逗号分隔", "", "text", "", "full")}${select("optimize", "排序偏好", { listed: "按设备顺序", cost: "优先低 CU", speed: "优先速度" })}${tick("background", "候补任务", false)}${field("deadline", "截止时间（可选）", "", "datetime-local", "", "full")}</div></details><div id="estimated"></div>${actions(btn("plan", "预估"), prime("submit", "加入队列", "plus"))}`,
+ <details><summary>依赖与缓存</summary><div class="formgrid">${field("cache", "缓存键")}${field("minmem", "最低显存 GiB", 0, "number")}${field("deps", "同批前置任务 ID，用逗号分隔", "", "text", "", "full")}${tick("background", "候补任务", false)}${field("deadline", "截止时间（可选）", "", "datetime-local", "", "full")}</div></details><div id="estimated"></div>${actions(btn("plan", "预估"), prime("submit", "加入队列", "plus"))}`,
   );
   jobOpts();
 }
@@ -636,6 +943,11 @@ function jobOpts() {
             tick("high_ram", "高系统内存", false)
           : select("pool", "资源池", poolOptions(k)) + numField("max_usd", "预留 USD", 0)) +
         select("mode", "实例策略", { reuse_only: "仅复用", reuse_or_create: "允许新建" });
+  if (["colab", "gce"].includes(k))
+    $("jobOpts").insertAdjacentHTML(
+      "beforeend",
+      field("pin", "指定实例 ID（选填，仅复用）", "", "text", "gc-…", "full"),
+    );
   $("estimated").innerHTML = "";
 }
 function jobSpec() {
@@ -654,10 +966,10 @@ function jobSpec() {
       depends: val("deps")
         .split(/[,，\s]+/)
         .filter(Boolean),
-      optimize: val("optimize"),
+      resource_id: $("pin") ? val("pin") : "",
       deadline: val("deadline") ? Date.parse(val("deadline")) / 1000 : 0,
     };
-  if (k !== "demo") o.mode = val("mode");
+  if (k !== "demo") o.mode = o.resource_id ? "reuse_only" : val("mode");
   if (k === "colab")
     Object.assign(o, {
       devices: val("devices")
@@ -674,7 +986,7 @@ const poolForm = (id) => {
   const p = s.pools[id] || {};
   modal(
     id ? "编辑资源池" : "登记资源池",
-    `<p>只登记现有配置，不创建云资源。保存后可运行只读检查。</p><div class="formgrid">${field("poolid", "资源池 ID", id)}${select("type", "类型", { gce: "GCE", run: "Cloud Run" }, p.provider)}${field("project", "项目 ID", p.project || s.quota_project)}${field("zone", "区域或可用区", p.zone)}${field("name", "实例模板或 Job 名称", p.name)}${field("bucket", "专用 GCS 桶名", p.bucket)}${field("device", "设备", p.device || "CPU")}${numField("vram", "每卡显存 GiB", p.vram || 0)}${numField("hourly", "整机时价 USD", p.hourly)}${numField("overhead", "额外费用预留 USD", p.overhead)}${numField("slots", "计算槽位", p.slots || 1)}${tick("spot", "Spot（仅 GCE）", p.spot ?? true)}</div>${actions(prime("savepool", "保存资源池"))}`,
+    `<p>只登记现有配置，不创建云资源。保存后可运行只读检查。</p><div class="formgrid">${field("poolid", "资源池 ID", id)}${select("type", "类型", { gce: "GCE", run: "Cloud Run" }, p.provider)}${field("project", "项目 ID", p.project || s.quota_project)}${field("zone", "区域或可用区", p.zone)}${field("name", "实例模板或 Job 名称", p.name)}${field("bucket", "专用 GCS 桶名", p.bucket)}${field("device", "设备", p.device || "CPU")}${numField("vram", "每卡显存 GiB", p.vram || 0)}${numField("hourly", "整机时价 USD", p.hourly)}${numField("overhead", "额外费用预留 USD", p.overhead)}${numField("slots", "计算槽位", p.slots || 1)}${tick("spot", "Spot（仅 GCE）", p.spot ?? true)}${field("machine_type", "机型（选填）", p.machine_type)}${numField("vcpu", "vCPU（选填）", p.vcpu ?? "")}${numField("ram_gib", "系统内存 GiB（选填）", p.ram_gib ?? "")}</div>${actions(prime("savepool", "保存资源池"))}`,
   );
   if (id) $("poolid").disabled = true;
 };
@@ -682,6 +994,29 @@ async function handle(k, id) {
   let j = s.jobs.find((x) => x.id === id),
     r = s.resources.find((x) => x.id === id);
   switch (k) {
+    case "machineView":
+      machineView = id;
+      return render();
+    case "lookup":
+      return lookup();
+    case "machineNext":
+      return lookup(machineOffset + 30);
+    case "machinePrev":
+      return lookup(Math.max(0, machineOffset - 30));
+    case "machineDetail":
+      return modal("机器记录", json(machineData[id]));
+    case "pin":
+    case "usepool":
+      return chooseMachine(id, k === "pin");
+    case "readCosts":
+      return loadCosts();
+    case "costDetail":
+      return modal("费用明细", json(reportData.attempts[id]));
+    case "import":
+      return importDialog();
+    case "billPreview":
+    case "billCommit":
+      return billOp(k === "billCommit");
     case "x":
       return dismiss();
     case "settings":
@@ -820,6 +1155,9 @@ async function handle(k, id) {
           name: val("name"),
           zone: val("zone"),
           bucket: val("bucket"),
+          machine_type: val("machine_type"),
+          vcpu: val("vcpu") ? num("vcpu") : null,
+          ram_gib: val("ram_gib") ? num("ram_gib") : null,
           device: val("device"),
           vram: num("vram"),
           slots: num("slots"),
@@ -964,6 +1302,10 @@ document.addEventListener("input", (e) => {
     filter = val("filter");
     $("jobtable").innerHTML = jobTable(false);
   }
+  if (e.target.id === "pin") {
+    $("mode").disabled = !!val("pin");
+    if (val("pin")) $("mode").value = "reuse_only";
+  }
   if ($("estimated")) $("estimated").innerHTML = "";
 });
 document.addEventListener("change", (e) => {
@@ -972,6 +1314,7 @@ document.addEventListener("change", (e) => {
     draw();
   }
   if (e.target.id === "backend") jobOpts();
+  if (e.target.id === "mProvider") sourceNote();
 });
 $("hamburger").innerHTML = ico("menu");
 $("hamburger").onclick = () => document.body.classList.toggle("opened");

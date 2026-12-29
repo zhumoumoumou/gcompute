@@ -48,6 +48,7 @@ def execute(j):
                 complete(s, live, "cancelled")
                 return
             live["state"] = "running"
+            live["running_at"] = now()
             event(s, j["id"], "running")
         seconds = j["max_minutes"] * 60
         end = min(j["started"] + seconds, j["deadline"] or 2**40)
@@ -93,11 +94,14 @@ def execute(j):
                 live["heartbeat"] = now()
                 if kind == "colab":
                     c = s["credits"]["cu"]
-                    live["estimated_cu"] = round(
-                        c["rate"] * (now() - j["started"]) / 3600, 5
-                    )
+                    upper_cu = round(c["rate"] * (now() - j["started"]) / 3600, 5)
+                    if c["active"] == 1 and not live.get("cu_shared"):
+                        live["estimated_cu"] = upper_cu
+                    else:
+                        live["cu_shared"] = True
+                        live.pop("estimated_cu", None)
                     if (
-                        live["estimated_cu"] >= j["max_cu"]
+                        upper_cu >= j["max_cu"]
                         or c["balance"] <= s["policy"]["reserve_cu"]
                         or now() - c["at"] > 180
                     ):
@@ -160,6 +164,8 @@ def release(r, pool):
         ok = False
     with tx() as s:
         s["resources"][r["id"]]["state"] = "released" if ok else "unknown"
+        if ok:
+            s["resources"][r["id"]]["released_at"] = now()
         event(s, r["id"], "released" if ok else "release unconfirmed")
 
 
@@ -188,6 +194,18 @@ def tick():
             s["vault"].pop("gcp", None)
         expire_windows(s)
         for j in s["jobs"].values():
+            if j["state"] == "queued" and j.get("resource_id"):
+                target = s["resources"].get(j["resource_id"])
+                if (
+                    not target
+                    or target["state"] in ("stopping", "released")
+                    or target.get("drain")
+                ):
+                    j.update(
+                        state="cancelled", ended=now(), error="pinned resource retired"
+                    )
+                    event(s, j["id"], "target retired, no reassignment")
+                    continue
             if j["state"] == "queued" and j["deadline"] and now() >= j["deadline"]:
                 j.update(state="cancelled", ended=now())
                 event(s, j["id"], "deadline expired")

@@ -245,6 +245,11 @@ def _provision(j, r, pool):
     if not tp:
         raise Rejected("template missing")
     props = tp["properties"]
+    if (
+        pool.get("machine_type")
+        and props["machineType"].split("/")[-1] != pool["machine_type"]
+    ):
+        raise Rejected("template machine type changed")
     check(
         len(props["disks"]) == 1
         and props["disks"][0]["boot"]
@@ -294,6 +299,7 @@ def _provision(j, r, pool):
     disk = gcp("GET", url.rsplit("/", 1)[0] + "/disks/" + disk_name)
     with tx() as s:
         s["resources"][name].update(
+            machine_type=vm["machineType"].split("/")[-1],
             boot_id=disk["id"],
             boot_name=disk_name,
             zone=pool["zone"],

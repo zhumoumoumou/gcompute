@@ -5,6 +5,11 @@ from pathlib import Path
 
 p = argparse.ArgumentParser()
 p.add_argument(
+    "--query-only",
+    action="store_true",
+    help="Expose only machine discovery, plans, credits and costs in MCP",
+)
+p.add_argument(
     "action", choices=["console", "mcp", "cloud", "check"], nargs="?", default="console"
 )
 alias = Path(__file__).parent / ".state" / "ssh-host"
@@ -41,7 +46,7 @@ def remote(args, **kw):
 
 
 if a.action == "mcp":
-    sys.exit(remote("").returncode)
+    sys.exit(remote("--query-only" if a.query_only else "").returncode)
 if a.action == "cloud":
     binary = shutil.which(a.gcloud) or str(Path(a.gcloud).resolve(strict=True))
     token = subprocess.check_output(

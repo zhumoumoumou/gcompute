@@ -15,6 +15,9 @@ class Pool(BaseModel):
     overhead: float = Field(gt=0)
     slots: int = Field(default=1, ge=1, le=8)
     spot: bool = True
+    machine_type: str = Field(default="", pattern=r"^[a-z0-9-]{0,64}$")
+    vcpu: int | None = Field(default=None, ge=1, le=4096)
+    ram_gib: float | None = Field(default=None, gt=0, le=100000)
 
 
 def start_check(s, provider, pool=""):
@@ -69,6 +72,27 @@ def start_check(s, provider, pool=""):
 
 
 def action(op, a, admin=False):
+    if op in (
+        "machines",
+        "machine_types",
+        "machine_live",
+        "machine_zones",
+        "machine_quotas",
+        "machine_accelerators",
+    ):
+        from machines import query
+
+        with tx(True) as s:
+            snapshot = s
+        return query(snapshot, op, a)
+    if op in ("costs", "bill_preview", "bill_import"):
+        from costs import report, ingest
+
+        with tx(op != "bill_import") as s:
+            if op == "costs":
+                return report(s, **a)
+            check(admin, "dashboard admin required")
+            return ingest(s, a, op == "bill_import")
     if op in ("pool_check", "pool_remove"):
         check(admin, "dashboard admin required")
         key = a["id"]
@@ -275,6 +299,12 @@ def action(op, a, admin=False):
                             "result",
                             "result_sha",
                             "estimated_cu",
+                            "cu_shared",
+                            "device",
+                            "cost_plan",
+                            "running_at",
+                            "slot",
+                            "error",
                         ]
                         if k in j
                     }
@@ -328,7 +358,8 @@ def action(op, a, admin=False):
                 ),
                 "pool busy",
             )
-            s["pools"][a["id"]] = Pool(**a["config"]).model_dump()
+            cfg = Pool(**a["config"]).model_dump()
+            s["pools"][a["id"]] = dict(cfg, priced_at=now())
         elif op == "credit":
             balance = float(a["balance"])
             expires = int(a["expires"])
@@ -357,8 +388,10 @@ def action(op, a, admin=False):
                 event(s, "admin", op)
                 return {"ok": True}
             s["vault"]["gcp"] = api.seal(a["token"])
+            s["cloud_project"] = a.get("project")
             s["gcp_until"] = int(a["expires"])
         elif op == "disconnect":
+            s.pop("cloud_project", None)
             check(
                 all(
                     r["state"] == "released"
@@ -372,6 +405,7 @@ def action(op, a, admin=False):
             s.pop("quota_project", None)
             s.pop("next_grant", None)
         elif op == "cloud_logout":
+            s.pop("cloud_project", None)
             check(
                 not any(
                     r["provider"] in ("gce", "run") and r["state"] != "released"

@@ -17,7 +17,8 @@ def rpc(op, args=None):
     return r.json()
 
 
-if __name__ == "__main__" and len(sys.argv) > 1:
+QUERY_ONLY = __name__ == "__main__" and sys.argv[1:] == ["--query-only"]
+if __name__ == "__main__" and len(sys.argv) > 1 and not QUERY_ONLY:
     a = sys.argv[1]
     if a == "ticket":
         print(rpc(a)["ticket"])
@@ -26,65 +27,181 @@ if __name__ == "__main__" and len(sys.argv) > 1:
     sys.exit()
 from mcp.server.fastmcp import FastMCP
 
-m = FastMCP("gcompute")
+m = FastMCP("gcompute-query" if QUERY_ONLY else "gcompute")
 
 
-@m.tool(name="jobs.templates")
+def expose(name):
+    public = {
+        "machines.used",
+        "machines.search",
+        "machines.live",
+        "costs.report",
+        "jobs.plan",
+        "jobs.templates",
+        "credits.status",
+    }
+    if QUERY_ONLY and name not in public:
+        return lambda function: function
+    return m.tool(name=name)
+
+
+@expose(name="machines.used")
+def used_machines(
+    provider: str = "",
+    batch: str = "",
+    state: str = "",
+    resource_id: str = "",
+    include_demo: bool = False,
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """Read local allocations, including retired and unconfirmed attempts. Filter by batch/provider/state/id. Pin a managed id in jobs.plan with resource_id and reuse_only. No ranking."""
+    return rpc(
+        "machines",
+        dict(
+            view="used",
+            provider=provider,
+            batch=batch,
+            state=state,
+            resource_id=resource_id,
+            include_demo=include_demo,
+            offset=offset,
+            limit=limit,
+        ),
+    )
+
+
+@expose(name="machines.search")
+def search_machines(
+    view: str = "pools",
+    q: str = "",
+    zone: str = "",
+    region: str = "",
+    project: str = "",
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """Read pools, reference (dated Iowa prices), discovered (cache), zones, types or accelerators (supply zone), or quotas (supply region). Cloud calls require a connected project. Neither quota nor listings establish stock."""
+    op = {
+        "pools": "machines",
+        "reference": "machines",
+        "discovered": "machines",
+        "zones": "machine_zones",
+        "types": "machine_types",
+        "accelerators": "machine_accelerators",
+        "quotas": "machine_quotas",
+    }.get(view)
+    if not op:
+        raise ValueError("unknown machine view")
+    return rpc(
+        op,
+        dict(
+            view=view,
+            q=q,
+            project=project,
+            zone=zone,
+            region=region,
+            offset=offset,
+            limit=limit,
+        ),
+    )
+
+
+@expose(name="machines.live")
+def live_machines(
+    provider: str,
+    project: str = "",
+    zone: str = "",
+    q: str = "",
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """List Colab assignments or GCE instances now, independent of pools. GET only. Discovery does not adopt, start or stop machines."""
+    return rpc(
+        "machine_live",
+        dict(
+            provider=provider,
+            project=project,
+            zone=zone,
+            q=q,
+            offset=offset,
+            limit=limit,
+        ),
+    )
+
+
+@expose(name="costs.report")
+def cost_report(
+    batch: str = "", job_id: str = "", resource_id: str = "", include_demo: bool = False
+) -> dict:
+    """Read attempt-level CU estimates, USD reservations, imported charges, credits and unmatched lines. No billing changes."""
+    return rpc(
+        "costs",
+        dict(
+            batch=batch,
+            job_id=job_id,
+            resource_id=resource_id,
+            include_demo=include_demo,
+        ),
+    )
+
+
+@expose(name="jobs.templates")
 def templates() -> dict:
     """Installed operator-reviewed templates, digests and submission schema. No inline code or secrets."""
     return rpc("templates")
 
 
-@m.tool(name="jobs.plan")
+@expose(name="jobs.plan")
 def plan(spec: dict) -> dict:
     """Preview placement without allocation. Use jobs.templates for schema."""
     return rpc("plan", spec)
 
 
-@m.tool(name="jobs.submit")
+@expose(name="jobs.submit")
 def submit(spec: dict) -> dict:
     """Enqueue approved workload. Idempotent by batch and key. Defaults to demo. Never send credentials."""
     return rpc("submit", spec)
 
 
-@m.tool(name="jobs.get")
+@expose(name="jobs.get")
 def get(id: str) -> dict:
     """Read status and receipts."""
     return rpc("job", {"id": id})
 
 
-@m.tool(name="jobs.explain")
+@expose(name="jobs.explain")
 def explain(id: str) -> dict:
     """Explain why a queued job is waiting."""
     j = get(id)
     return j.get("plan") or {"state": j["state"]}
 
 
-@m.tool(name="jobs.events")
+@expose(name="jobs.events")
 def events(after: int = 0, id: str = "") -> list:
     """Incremental events, optionally scoped to a subject."""
     return rpc("events", {"after": after, "id": id})
 
 
-@m.tool(name="jobs.cancel")
+@expose(name="jobs.cancel")
 def cancel(id: str) -> dict:
     """Request cancellation. A pending or unknown cancellation still holds the lease."""
     return rpc("cancel", {"id": id})
 
 
-@m.tool(name="jobs.resume")
+@expose(name="jobs.resume")
 def resume(id: str) -> dict:
     """Retry a confirmed failed or cancelled task, rechecking all budgets."""
     return rpc("resume", {"id": id})
 
 
-@m.tool(name="jobs.priority")
+@expose(name="jobs.priority")
 def priority(id: str, value: int) -> dict:
     """Change priority from 0 to 9, highest first."""
     return rpc("priority", {"id": id, "value": value})
 
 
-@m.tool(name="credits.status")
+@expose(name="credits.status")
 def credits(refresh_colab: bool = False) -> dict:
     """Read confirmed credits, optionally refresh Colab account usage."""
     if refresh_colab:
@@ -92,7 +209,7 @@ def credits(refresh_colab: bool = False) -> dict:
     return rpc("credits")
 
 
-@m.tool(name="resources.list")
+@expose(name="resources.list")
 def resources(refresh_cloud: bool = False) -> dict:
     """Managed leases and observed sessions. Optionally refresh configured GCE zones."""
     if refresh_cloud:
@@ -100,49 +217,49 @@ def resources(refresh_cloud: bool = False) -> dict:
     return rpc("resources")
 
 
-@m.tool(name="resources.inspect")
+@expose(name="resources.inspect")
 def inspect_resource(id: str) -> dict:
     """Return one managed resource and its active reference count."""
     return next(r for r in resources()["resources"] if r["id"] == id)
 
 
-@m.tool(name="resources.protect")
+@expose(name="resources.protect")
 def protect(id: str) -> dict:
     """Block further dispatch and idle release until admin unprotects."""
     return rpc("protect", {"id": id, "enabled": True})
 
 
-@m.tool(name="resources.drain")
+@expose(name="resources.drain")
 def drain(id: str) -> dict:
     """Refuse new work and retire after last lease."""
     return rpc("drain", {"id": id})
 
 
-@m.tool(name="artifacts.verify")
+@expose(name="artifacts.verify")
 def verify(id: str) -> dict:
     """Verify the stored result digest, not external delivery."""
     return rpc("verify", {"id": id})
 
 
-@m.tool(name="batches.close")
+@expose(name="batches.close")
 def close(batch: str) -> dict:
     """Seal terminal batch and arrange release of unprotected owned compute."""
     return rpc("close", {"batch": batch})
 
 
-@m.tool(name="batches.verify_archive")
+@expose(name="batches.verify_archive")
 def check_archive(batch: str) -> dict:
     """Read and verify the Drive receipt and any declared result files."""
     return rpc("check_archive", {"batch": batch})
 
 
-@m.tool(name="usage.summary")
+@expose(name="usage.summary")
 def usage(batch: str = "") -> dict:
     """Per batch counters and runtime estimates."""
     return rpc("usage", {"batch": batch})
 
 
-@m.tool(name="usage.profiles")
+@expose(name="usage.profiles")
 def profiles() -> dict:
     """Historical provider and accelerator profiles."""
     return rpc("profile")

@@ -40,6 +40,33 @@ The optional console health checks require an idle account/queue and explicit co
 
 ## Controls
 
+### Caller-directed machine selection
+
+Start `python client.py mcp --host ALIAS --query-only` for a discovery-only MCP tool list. This limits exposed tools, not the privileges of the underlying SSH login. Do not share an operator SSH key. Machine queries never allocate, adopt or delete an instance. No LLM runs in this path. The caller chooses the provider, pool, device order and whether a new allocation is allowed.
+
+| MCP operation | Input examples | Meaning |
+|---|---|---|
+| `machines.used` | `{"provider":"colab"}`, `{"batch":"example"}` | Local allocation history including unsuccessful attempts, references, active jobs and timestamps. Demo rows are hidden by default. |
+| `machines.live` | `{"provider":"gce"}`, `{"provider":"colab"}` | Current provider assignments or project instances, including instances outside pools. Only selected metadata is returned. |
+| `machines.search` | `{"view":"pools"}`, `{"view":"discovered"}`, `{"view":"reference"}` | Registered pool settings, timestamped observations or dated public example prices. |
+| `machines.search` | `{"view":"zones"}`, `{"view":"types","zone":"us-central1-a","q":"g2-"}`, `{"view":"accelerators","zone":"us-central1-a"}`, `{"view":"quotas","region":"us-central1","q":"GPU"}` | Provider listings and quota. Project defaults to the connected gcloud project. Explicit projects must be connected or registered in a pool. Requires a current Cloud grant but no permission to provision in the scheduler. |
+| `costs.report` | `{"batch":"example"}`, `{"resource_id":"gc-…"}`, `{"job_id":"…"}` | Read estimates, reservations, attempts and imported bill amounts separately. |
+
+Pass `offset` and `limit` to paginate. A machine type, accelerator listing or quota is not a capacity guarantee. Historical resources are not proof of availability. The [reference prices](https://cloud.google.com/products/compute/pricing/accelerator-optimized) are a December 29, 2026 Iowa snapshot for six shapes, not live quotes or a budget source. Check [hardware specifications](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines) and verify applicable prices at dispatch.
+
+Use `jobs.plan` for a dry run. To pin a managed machine set `resource_id`, `mode: "reuse_only"` and the same batch, provider, pool and device. A mismatch blocks the plan. Retirement cancels queued pinned work instead of switching machines. Without a pin, compatible instances may be reused. Colab uses the caller's ordered list among eligible devices, without cost or speed scoring. Old `optimize: cost/speed` requests must supply an explicit device order instead. GCP execution still requires an approved pool and a budget. Discovery grants no execution rights.
+
+### Cost attribution
+
+Import **normalized USD rows** in the console under 费用归因. Preview first. Do not upload login details or raw exports. Map the [detailed billing export](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/detailed-usage) to one stable line ID per charge, preserving separate correction lines. Use cost before credits and positive discount amounts. Categories are `cpu, ram, gpu, network, storage, other`. Example format:
+
+```csv
+line_id,category,cost_usd,credit_usd,resource_id,job_id,attempt
+invoice-example-1,network,0.15,0.05,,,
+```
+
+Match an attempt with the scheduler job ID and 1-based attempt number. A managed resource ID, numeric GCE instance/boot disk ID or captured Cloud Run execution path can also be matched. A shared charge stays at resource/batch level. Unmatched rows remain separate. Missing bills are unknown, never inferred from reservations. Import is append-only, validates the preview and ignores identical duplicate lines. Conflicting IDs are rejected. Limit 2,000 lines per import and 10,000 per installation. Estimates and manual imports do not change provider balances. The service does not enable exports or run paid billing queries.
+
 The responsive console separates activity, queue, leases, pools, budgets, archives, events and settings. Trends use the last active time interval, counting overlapping attempts separately. Success rate excludes cancellations. A stale Colab balance is marked until refreshed. The GCP pool check reads an existing template or job and tests the controller's bucket permissions. It does not create resources or attest to the permissions inside the remote worker.
 
 ### Single-device workers

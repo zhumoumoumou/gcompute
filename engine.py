@@ -1,6 +1,6 @@
 """Small single-operator scheduler. Mutations run under a PostgreSQL row lock."""
 
-import json, hashlib, time, uuid, re, math
+import json, hashlib, time, uuid, re
 from pathlib import Path
 from contextlib import contextmanager
 import os, psycopg
@@ -127,7 +127,8 @@ class Spec(BaseModel):
     max_usd: float = Field(default=0, ge=0, le=10000)
     priority: int = Field(default=5, ge=0, le=9)
     mode: Literal["reuse_only", "reuse_or_create"] = "reuse_only"
-    optimize: Literal["listed", "cost", "speed"] = "listed"
+    optimize: Literal["listed"] = "listed"
+    resource_id: str = Field(default="", pattern=r"^(gc-[a-f0-9]{16})?$")
     background: bool = False
     depends: list[str] = Field(default_factory=list, max_length=100)
     cache_key: str = Field(default="", max_length=100)
@@ -135,7 +136,18 @@ class Spec(BaseModel):
 
 
 def spec(raw):
+    check(
+        raw.get("optimize", "listed") == "listed",
+        "specify device order, not an optimization mode",
+    )
     v = Spec(**raw).model_dump()
+    if not v["resource_id"]:
+        v.pop("resource_id")  # retain the existing idempotency digest
+    else:
+        check(
+            v["mode"] == "reuse_only" and v["provider"] != "run",
+            "pinned resources require reuse_only",
+        )
     check(v["template"] in TEMPLATES, "unknown template")
     check(len(json.dumps(v["params"], allow_nan=False)) < 8192, "params too large")
     check(
@@ -162,6 +174,15 @@ def submit(s, raw):
             )
             return j
     check(v["batch"] not in s["closed"], "batch closed")
+    if v.get("resource_id"):
+        target = s["resources"].get(v["resource_id"])
+        check(
+            target
+            and target["state"] not in ("released", "stopping")
+            and not target.get("drain")
+            and all(target[k] == v[k] for k in ("provider", "pool", "batch")),
+            "pinned resource unavailable",
+        )
     check(
         all(
             i in s["jobs"] and s["jobs"][i]["batch"] == v["batch"] for i in v["depends"]
@@ -200,6 +221,8 @@ def plan(s, v):
 
     if v.get("deadline") and t >= v["deadline"]:
         return wait("deadline expired")
+    if v["batch"] in s["closed"]:
+        return wait("batch closed")
     if p["paused"]:
         return wait("paused")
     window = s.get("test_window")
@@ -233,7 +256,11 @@ def plan(s, v):
         and (kind != "gce" or r.get("expires", 0) > t + v["max_minutes"] * 60 + 30)
         and now() < r.get("until", 2**40)
     ]
-    candidates.sort(key=lambda r: r.get("cache_key") != v["cache_key"])
+    target = v.get("resource_id")
+    if target:
+        candidates = [r for r in candidates if r["id"] == target]
+        if not candidates:
+            return wait("pinned resource unavailable")
     device = "CPU"
     cost = 0
     if kind == "colab":
@@ -256,28 +283,6 @@ def plan(s, v):
             return wait("device cooldown")
         if any(x["provider"] == "colab" and x["state"] == "starting" for x in busy):
             return wait("refreshing account rate")
-        if v["optimize"] != "listed":
-
-            def score(d):
-                samples = [
-                    j
-                    for j in s["jobs"].values()
-                    if j.get("device") == d
-                    and j["provider"] == kind
-                    and j["template"] == v["template"]
-                    and j["state"] == "succeeded"
-                    and j["high_ram"] == v["high_ram"]
-                ]
-                vals = [
-                    j.get("estimated_cu")
-                    if v["optimize"] == "cost"
-                    else j["ended"] - j["started"]
-                    for j in samples
-                ]
-                vals = [x for x in vals if x is not None]
-                return sum(vals) / len(vals) if vals else math.inf
-
-            devices.sort(key=score)
         candidates = [
             r
             for r in candidates
@@ -285,6 +290,9 @@ def plan(s, v):
             and r["high_ram"] == v["high_ram"]
             and r.get("vram", 0) >= v["min_vram_gib"]
         ]
+        candidates.sort(key=lambda r: devices.index(r["device"]))
+        if target and not candidates:
+            return wait("pinned hardware mismatch")
         device = devices[0]
         if (
             not candidates
@@ -321,7 +329,12 @@ def plan(s, v):
         if s.get("gcp_until", 0) < t + v["max_minutes"] * 60 + 180:
             return wait("Cloud token too short")
         cost = (
-            pool["hourly"] * (v["max_minutes"] * 60 + p["idle_seconds"] + 180) / 3600
+            pool["hourly"]
+            * (
+                v["max_minutes"] * 60
+                + (max(p["idle_seconds"] + 180, 300) if kind == "gce" else 0)
+            )
+            / 3600
             + pool["overhead"]
         )
         if cost > v["max_usd"] or v["max_usd"] > c["balance"] or not v["max_usd"]:
@@ -354,6 +367,25 @@ def reserve(s):
         if not a["reuse"]:
             pool = s["pools"].get(j["pool"], {})
             s["resources"][rid] = dict(
+                config={
+                    k: pool[k]
+                    for k in (
+                        "project",
+                        "zone",
+                        "device",
+                        "vram",
+                        "spot",
+                        "hourly",
+                        "overhead",
+                        "machine_type",
+                        "vcpu",
+                        "ram_gib",
+                        "priced_at",
+                    )
+                    if k in pool
+                }
+                if j["provider"] in ("gce", "run")
+                else {},
                 id=rid,
                 batch=j["batch"],
                 provider=j["provider"],
@@ -380,6 +412,14 @@ def reserve(s):
             available, key=lambda i: warm.get(str(i)) != [j["code_sha"], j["cache_key"]]
         )
         j.update(
+            cost_plan=dict(
+                estimate_usd=a["usd_estimate"]
+                if j["provider"] in ("gce", "run")
+                else None,
+                reserved_usd=j["max_usd"] if j["provider"] in ("gce", "run") else None,
+                reserved_cu=j["max_cu"] if j["provider"] == "colab" else None,
+                reused=bool(a["reuse"]),
+            ),
             slot=selected,
             resource=rid,
             device=a["device"],
@@ -402,6 +442,7 @@ def complete(s, j, state, receipt=None):
             j["result_sha"] = digest(receipt)
         if not r.get("remote") or j["provider"] == "run":
             r["state"] = "released"
+            r["released_at"] = now()
         if state != "succeeded":
             r["drain"] = True
         r["idle_since"] = now()
