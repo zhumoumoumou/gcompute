@@ -4,6 +4,33 @@ from worker import execute
 
 
 class Case(unittest.TestCase):
+    def test_colab_payload_scoping(self):
+        from providers import colab_code
+
+        j = submit(self.s, dict(self.a, provider="colab", template="resident"))
+        compile(colab_code(j), "colab", "exec")
+        other = submit(self.s, dict(self.a, key="plain", provider="colab"))
+        compile(colab_code(other), "colab", "exec")
+
+    def test_readonly_preflight(self):
+        from unittest.mock import patch
+        from providers import preflight
+
+        cfg = dict(provider="run", project="example", zone="region", name="worker")
+        with patch("providers.gcp") as get, patch("providers.storage") as storage:
+            get.return_value = {
+                "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
+                "template": {"template": {"containers": [{}]}},
+            }
+            storage.return_value.test_iam_permissions.return_value = [
+                "storage.objects.get",
+                "storage.objects.list",
+            ]
+            self.assertEqual(
+                preflight(cfg)["missing_permissions"], ["storage.objects.create"]
+            )
+            self.assertEqual(get.call_args.args[0], "GET")
+
     def test_checkpoint(self):
         from checkpoints import Checkpoints
         from unittest.mock import Mock
@@ -121,6 +148,7 @@ class Case(unittest.TestCase):
         r = j["resource"]
         submit(self.s, dict(self.a, key="b"))
         other = self.run_one()
+        self.assertNotEqual(j["slot"], other["slot"])
         self.assertEqual(len(refs(self.s, r)), 2)
         complete(self.s, other, "cancelled")
         self.assertEqual(refs(self.s, r), [j])

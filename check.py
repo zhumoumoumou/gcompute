@@ -5,6 +5,9 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 base = "http://127.0.0.1:8080"
+for asset in ("ui.js", "ui.css"):
+    r = requests.get(base + "/" + asset, timeout=5)
+    assert r.ok and len(r.content) > 1000
 s = requests.Session()
 s.headers["x-gc"] = "1"
 assert s.post(base + "/api/snapshot", json={}).status_code == 403

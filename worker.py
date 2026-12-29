@@ -18,7 +18,53 @@ def digest(data):
     ).hexdigest()
 
 
-def execute(bucket, name, item, slot):
+class WarmProcess:
+    def __init__(self):
+        self.proc = None
+
+    def close(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc = None
+
+    def run(self, item, env, cancelled):
+        import select
+
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.proc = subprocess.Popen(
+                [sys.executable, "-Bu", str(ROOT / "resident.py")],
+                text=True,
+                env={
+                    k: v
+                    for k, v in env.items()
+                    if k not in ("GCOMPUTE_LEASE", "GCOMPUTE_SPEC_SHA")
+                },
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                start_new_session=True,
+            )
+        try:
+            p = self.proc
+            p.stdin.write(json.dumps(item) + "\n")
+            p.stdin.flush()
+            while not select.select([p.stdout], [], [], 2)[0]:
+                if cancelled():
+                    raise RuntimeError("cancelled")
+            msg = json.loads(p.stdout.readline(65000))
+            if "error" in msg:
+                self.close()
+            return msg
+        except Exception:
+            self.close()
+            raise
+
+
+def execute(bucket, name, item, slot, warm=None):
     obj = bucket.blob(name + ".claim")
     try:
         obj.upload_from_string(str(time.time()), if_generation_match=0)
@@ -51,6 +97,23 @@ def execute(bucket, name, item, slot):
             raise RuntimeError("insufficient memory")
         if time.time() >= item["expires"] or bucket.blob(name + ".cancel").exists():
             raise RuntimeError("expired or cancelled")
+        if warm and src.startswith("# gcompute: resident"):
+            receipt.update(
+                warm.run(
+                    item,
+                    env,
+                    lambda: (
+                        time.time() >= item["expires"]
+                        or bucket.blob(name + ".cancel").exists()
+                    ),
+                )
+            )
+            bucket.blob(name + ".receipt").upload_from_string(
+                json.dumps(receipt), if_generation_match=0
+            )
+            return
+        if warm:
+            warm.close()
         wrapper = (
             "import sys,json\nparams,job_id=json.load(sys.stdin)\n"
             + src
@@ -105,6 +168,7 @@ def main():
         lane = res.text.strip()
     slots = int(os.getenv("GCOMPUTE_SLOTS", "1"))
     inflight = {}
+    slots_cache = [WarmProcess() for _ in range(slots)]
     seen = set()
     with ThreadPoolExecutor(slots) as pool:
         while True:
@@ -130,9 +194,18 @@ def main():
                         "gcompute/" + lane + "/" + data["lease"] + ".request"
                     ):
                         continue
-                    slot = next(i for i in range(slots) if i not in inflight)
+                    if int(data.get("slot", 0)) not in range(slots):
+                        continue
+                    slot = int(data.get("slot", 0))
+                    if slot in inflight:
+                        continue
                     inflight[slot] = pool.submit(
-                        execute, bucket, b.name[:-8], data, slot if slots > 1 else None
+                        execute,
+                        bucket,
+                        b.name[:-8],
+                        data,
+                        slot if slots > 1 else None,
+                        slots_cache[slot],
                     )
                     seen.add(b.name)
                     if len(inflight) >= slots:

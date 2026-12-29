@@ -237,7 +237,7 @@ def plan(s, v):
     device = "CPU"
     cost = 0
     if kind == "colab":
-        if v["template"] in ("transfer", "checkpoint"):
+        if v["template"] in ("transfer", "checkpoint", "train"):
             return wait("GCS worker required")
         if "colab" not in s["vault"]:
             return wait("connect Google first")
@@ -371,7 +371,16 @@ def reserve(s):
         if j["provider"] in ("gce", "run"):
             s["credits"]["usd"]["balance"] -= j["max_usd"]
             j["artifact_bucket"] = s["pools"][j["pool"]]["bucket"]
+        occupied = {x.get("slot", 0) for x in refs(s, rid)}
+        available = [
+            i for i in range(s["resources"][rid]["slots"]) if i not in occupied
+        ]
+        warm = s["resources"][rid].get("warm_slots", {})
+        selected = min(
+            available, key=lambda i: warm.get(str(i)) != [j["code_sha"], j["cache_key"]]
+        )
         j.update(
+            slot=selected,
             resource=rid,
             device=a["device"],
             lease=ident(),

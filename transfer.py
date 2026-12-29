@@ -1,6 +1,7 @@
 """Worker-side content cache. Transfers never pass through the scheduler."""
 
 import hashlib, time, fcntl, shutil
+from concurrent.futures import wait
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,27 +33,56 @@ def download(bucket, asset, root, streams=4, block=16 * 1024**2):
         if b.size != asset["size"]:
             raise ValueError("size")
         gen = b.generation
-        parts = root / (h + "." + str(gen))
+        parts = root / (h + "." + str(gen) + "." + str(block))
         parts.mkdir(exist_ok=True)
-        if shutil.disk_usage(root).free < 2 * b.size + 64 * 1024**2:
+        if parts.is_symlink():
+            raise ValueError("unsafe partial directory")
+        present = sum(
+            p.stat().st_size
+            for p in parts.iterdir()
+            if p.name.isdigit() or p.name == "merged.part"
+        )
+        if shutil.disk_usage(root).free < 2 * b.size - present + 64 * 1024**2:
             raise OSError("cache capacity")
 
         def part(off):
             path = parts / str(off)
             size = min(b.size - off, block)
-            if path.exists() and path.stat().st_size == size:
+            marker = path.with_suffix(".sha256")
+            if (
+                path.exists()
+                and path.stat().st_size == size
+                and marker.exists()
+                and sha(path) == marker.read_text()
+            ):
                 return path
             tmp = path.with_suffix(".part")
-            b.download_to_filename(
-                str(tmp),
-                start=off,
-                end=off + size - 1,
-                if_generation_match=gen,
-                raw_download=True,
-                timeout=120,
-            )
+            for attempt in range(4):
+                try:
+                    b.download_to_filename(
+                        str(tmp),
+                        start=off,
+                        end=off + size - 1,
+                        if_generation_match=gen,
+                        raw_download=True,
+                        timeout=120,
+                    )
+                    if tmp.stat().st_size != size:
+                        raise IOError("short range")
+                    break
+                except Exception as exc:
+                    if attempt == 3 or getattr(exc, "code", None) in (
+                        400,
+                        401,
+                        403,
+                        404,
+                        412,
+                    ):
+                        raise
+                    time.sleep(2**attempt)
             if tmp.stat().st_size != size:
                 raise IOError("short read")
+            marker.write_text(sha(tmp))
             tmp.replace(path)
             return path
 
@@ -68,14 +98,9 @@ def download(bucket, asset, root, streams=4, block=16 * 1024**2):
             while offsets:
                 chunk = offsets[:width]
                 start = time.monotonic()
-                try:
-                    paths = list(pool.map(part, chunk))
-                except Exception:
-                    if width == 1:
-                        raise
-                    width = max(1, width // 2)
-                    time.sleep(2)
-                    continue
+                jobs = [pool.submit(part, o) for o in chunk]
+                wait(jobs)
+                paths = [job.result() for job in jobs]
                 elapsed = time.monotonic() - start
                 rate = sum(p.stat().st_size for p in paths) / max(0.001, elapsed)
                 if rate > peak * 1.08:

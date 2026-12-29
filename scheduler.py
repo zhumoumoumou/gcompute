@@ -130,6 +130,14 @@ def execute(j):
                 raise RuntimeError("provider result unavailable")
             with tx() as s:
                 s["resources"][rid]["cache_key"] = j["cache_key"]
+                warm = s["resources"][rid].setdefault("warm_slots", {})
+                slot = str(j.get("slot", 0))
+                if TEMPLATES[j["template"]].startswith(
+                    "# gcompute: resident"
+                ) and not receipt.get("error"):
+                    warm[slot] = [j["code_sha"], j["cache_key"]]
+                else:
+                    warm.pop(slot, None)
             finish(j, "failed" if receipt.get("error") else "succeeded", receipt)
             return
     except api.Rejected as e:

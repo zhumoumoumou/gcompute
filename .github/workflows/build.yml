@@ -17,6 +17,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Check training restart on CPU
+        env:
+          CUDA_VISIBLE_DEVICES: "-1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/worker-test"
+          . "$RUNNER_TEMP/worker-test/bin/activate"
+          python -m pip install numpy
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m unittest -v test_training
       - name: Build and exercise isolated stack
         run: |
           set -euo pipefail
@@ -25,10 +34,10 @@ jobs:
           docker build --build-arg REVISION="$GITHUB_SHA" -t "$GCOMPUTE_IMAGE" .
           sh service up --no-build -d
           curl --retry 15 --retry-all-errors --retry-delay 2 --fail http://127.0.0.1:18792/health
-          sh service exec -T app python -m unittest -v test_engine
+          sh service exec -T app python -m unittest -v test_engine test_io
           sh service exec -T app python check.py
           sh service exec -T app python bridge.py credits <<< '{}'
-          python -c "print(open('index.html').read().split('<script>')[1].split('</script>')[0])" | node --check
+          node --check ui.js
           sh service down
           docker save "$GCOMPUTE_IMAGE" | gzip -1 > gcompute-amd64.tar.gz
           zip -q gcompute-client.zip client.py console.cmd cloud.cmd README.md

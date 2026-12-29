@@ -101,6 +101,44 @@ def storage(pool):
     ).bucket(pool["bucket"])
 
 
+def preflight(pool):
+    """No allocation. This checks the current identity, not the runtime's service account."""
+    run = pool["provider"] == "run"
+    url = (
+        "https://run.googleapis.com/v2/projects/{project}/locations/{zone}/jobs/{name}"
+        if run
+        else "https://compute.googleapis.com/compute/v1/projects/{project}/global/instanceTemplates/{name}"
+    ).format(**pool)
+    item = gcp("GET", url)
+    check(item, "configured template or job not found")
+    if run:
+        check(
+            item.get("terminalCondition", {}).get("state") == "CONDITION_SUCCEEDED",
+            "Cloud Run job not ready",
+        )
+        check(
+            len(item["template"]["template"]["containers"]) == 1,
+            "one worker container required",
+        )
+    else:
+        disks = item["properties"]["disks"]
+        check(
+            len(disks) == 1
+            and disks[0].get("boot")
+            and disks[0].get("autoDelete")
+            and "initializeParams" in disks[0],
+            "requires disposable boot-only template",
+        )
+    required = ["storage.objects.create", "storage.objects.get", "storage.objects.list"]
+    missing = set(required) - set(storage(pool).test_iam_permissions(required))
+    return dict(
+        template_ready=True,
+        missing_permissions=sorted(missing),
+        scope="controller",
+        read_only=True,
+    )
+
+
 def inventory():
     with tx(True) as s:
         pools = s["pools"]
@@ -296,10 +334,33 @@ def stop(r, pool):
 
 def colab_code(j):
     # No commands or code are taken from the MCP request.
-    return (
+    header = (
         "import json, os, subprocess, shutil\n"
         "vram=max([int(x) for x in subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'], text=True).split()] or [0]) if shutil.which('nvidia-smi') else 0\n"
         "if vram < " + str(j["min_vram_gib"] * 1024) + ": raise RuntimeError('VRAM')\n"
+    )
+    source = TEMPLATES[j["template"]]
+    if source.startswith("# gcompute: resident"):
+        helper = (ROOT / "resident.py").read_text().split("def serve():")[0]
+        scope = (j["batch"], j["code_sha"], j["cache_key"])
+        return header + (
+            "if '_gc_store' not in globals():\n"
+            " _gc_lib={}\n"
+            " exec(" + repr(helper) + ",_gc_lib)\n"
+            " _gc_store=_gc_lib['Resident']()\n"
+            "_gc_value=_gc_store.run("
+            + repr(source)
+            + ","
+            + repr(scope)
+            + ",json.loads("
+            + repr(json.dumps(j["params"]))
+            + "),"
+            + repr(j["id"])
+            + ")\n"
+            "print('GCOMPUTE_RESULT '+json.dumps({'result':_gc_value,'vram':vram/1024}))"
+        )
+    return header + (
+        "if '_gc_store' in globals():_gc_store.clear()\n"
         "ctx={'params':json.loads("
         + repr(json.dumps(j["params"]))
         + "), 'job_id':"
@@ -318,6 +379,9 @@ def remote_request(j, r, pool):
         k: j[k]
         for k in (
             "id",
+            "batch",
+            "slot",
+            "cache_key",
             "lease",
             "params",
             "template",

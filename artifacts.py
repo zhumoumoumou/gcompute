@@ -3,7 +3,7 @@
 import re, time
 from urllib.parse import urlsplit
 import requests
-from engine import check
+from engine import check, tx, digest
 import providers
 
 
@@ -38,7 +38,11 @@ def declared(j):
     return artifacts
 
 
-def transfer(session, src, url, size):
+class ExpiredUpload(ValueError):
+    pass
+
+
+def transfer(session, src, url, size, probe=False):
     parsed = urlsplit(url)
     check(
         parsed.scheme == "https"
@@ -48,7 +52,6 @@ def transfer(session, src, url, size):
     )
     offset = 0
     failures = 0
-    probe = False
     while failures < 6:
         if probe:
             payload = b""
@@ -66,7 +69,11 @@ def transfer(session, src, url, size):
                 timeout=90,
                 allow_redirects=False,
             )
-        except (requests.Timeout, requests.ConnectionError):
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ):
             r = None
         if r is None or r.status_code == 429 or r.status_code >= 500:
             failures += 1
@@ -75,6 +82,8 @@ def transfer(session, src, url, size):
             continue
         if r.status_code in (200, 201):
             return r.json()["id"]
+        if r.status_code in (404, 410):
+            raise ExpiredUpload("session expired")
         check(r.status_code == 308, "Drive upload session invalid")
         current = (
             int(r.headers["Range"].split("-")[-1]) + 1 if r.headers.get("Range") else 0
@@ -88,6 +97,7 @@ def transfer(session, src, url, size):
 
 def archive_artifact(j, x, pool, folder, find, session, get, write):
     name = j["id"] + "-" + x["name"]
+    key = digest([folder, name, x["sha256"], x["generation"]])
     row = find(folder, name)
     if not row and write:
         check(
@@ -98,16 +108,33 @@ def archive_artifact(j, x, pool, folder, find, session, get, write):
         )
         blob.reload()
         check(blob.size == x["size"], "source size changed")
-        r = session.post(
-            "https://www.googleapis.com/upload/drive/v3/files",
-            params={"uploadType": "resumable", "fields": "id"},
-            headers={"X-Upload-Content-Length": str(x["size"])},
-            json={"name": name, "parents": [folder]},
-            timeout=30,
-        )
-        r.raise_for_status()
-        with blob.open("rb", chunk_size=8 * 1024**2) as stream:
-            transfer(session, stream, r.headers["Location"], x["size"])
+        with tx(True) as s:
+            saved = s.get("uploads", {}).get(key)
+        for attempt in range(2):
+            if saved:
+                url = providers.unseal(saved)
+            else:
+                r = session.post(
+                    "https://www.googleapis.com/upload/drive/v3/files",
+                    params={"uploadType": "resumable", "fields": "id"},
+                    headers={"X-Upload-Content-Length": str(x["size"])},
+                    json={"name": name, "parents": [folder]},
+                    timeout=30,
+                )
+                r.raise_for_status()
+                url = r.headers["Location"]
+                with tx() as s:
+                    s.setdefault("uploads", {})[key] = providers.seal(url)
+            try:
+                with blob.open("rb", chunk_size=8 * 1024**2) as stream:
+                    transfer(session, stream, url, x["size"], probe=bool(saved))
+                break
+            except ExpiredUpload:
+                if attempt:
+                    raise
+                saved = None
+                if find(folder, name):
+                    break
         row = find(folder, name)
     check(
         row
@@ -120,4 +147,7 @@ def archive_artifact(j, x, pool, folder, find, session, get, write):
         and not row["trashed"],
         "unverified artifact",
     )
+    if write:
+        with tx() as s:
+            s.get("uploads", {}).pop(key, None)
     return {"id": row["id"], "name": name, "size": x["size"], "sha256": x["sha256"]}

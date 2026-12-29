@@ -3,6 +3,7 @@ from importlib.resources import files
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse
 import uvicorn
 from google_auth_oauthlib.flow import InstalledAppFlow
 from engine import init, tx, ROOT, now, event, check
@@ -56,7 +57,7 @@ async def guard(req: Request, next):
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         }
     )
     return res
@@ -82,6 +83,16 @@ def browser(req):
 @app.get("/")
 def page():
     return HTMLResponse((ROOT / "index.html").read_text())
+
+
+@app.get("/ui.js")
+def javascript():
+    return FileResponse(ROOT / "ui.js", media_type="text/javascript")
+
+
+@app.get("/ui.css")
+def stylesheet():
+    return FileResponse(ROOT / "ui.css", media_type="text/css")
 
 
 @app.get("/health")
@@ -179,6 +190,7 @@ def callback(req: Request, state: str = "", code: str = ""):
             "busy",
         )
         s["vault"]["colab"] = api.seal(json.loads(cred.to_json()))
+        s.pop("uploads", None)
         s["credits"].pop("cu", None)
         s["inventory"] = [x for x in s["inventory"] if x["provider"] != "colab"]
         event(s, "admin", "Google linked")

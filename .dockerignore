@@ -2,6 +2,8 @@
 !*.py
 !requirements.txt
 !*.html
+!ui.js
+!ui.css
 !templates/
 !templates/*.py
 !templates/*.json

@@ -69,6 +69,30 @@ def start_check(s, provider, pool=""):
 
 
 def action(op, a, admin=False):
+    if op in ("pool_check", "pool_remove"):
+        check(admin, "dashboard admin required")
+        key = a["id"]
+        with tx(op == "pool_check") as s:
+            cfg = s["pools"][key]
+            if op == "pool_remove":
+                check(
+                    not any(
+                        j["pool"] == key and j["state"] not in FINAL
+                        for j in s["jobs"].values()
+                    ),
+                    "pool busy",
+                )
+                check(
+                    not any(
+                        r["pool"] == key and r["state"] != "released"
+                        for r in s["resources"].values()
+                    ),
+                    "pool busy",
+                )
+                s["pools"].pop(key)
+                event(s, key, "pool registration removed")
+                return {"ok": True}
+        return api.preflight(cfg)
     if op in ("archive", "check_archive"):
         check(admin or op == "check_archive", "dashboard confirmation required")
         from archive import run
@@ -344,6 +368,7 @@ def action(op, a, admin=False):
                 "release resources first",
             )
             s.update(vault={}, credits={}, inventory=[], gcp_until=0)
+            s.pop("uploads", None)
             s.pop("quota_project", None)
             s.pop("next_grant", None)
         elif op == "cloud_logout":
