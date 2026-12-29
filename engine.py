@@ -219,6 +219,12 @@ def plan(s, v):
     def wait(reason):
         return dict(ready=False, reason=reason)
 
+    import limits
+
+    denied = limits.blocked(s, v)
+    if denied:
+        return wait(denied)
+
     if v.get("deadline") and t >= v["deadline"]:
         return wait("deadline expired")
     if v["batch"] in s["closed"]:
@@ -324,9 +330,14 @@ def plan(s, v):
         if kind == "run":
             candidates = []
         c = s["credits"].get("usd", {})
-        if c.get("expires", 0) < t + v["max_minutes"] * 60 or t - c.get("at", 0) > 3600:
+        if not s.get("budget") and (
+            c.get("expires", 0) < t + v["max_minutes"] * 60 or t - c.get("at", 0) > 3600
+        ):
             return wait("refresh confirmed credit")
-        if s.get("gcp_until", 0) < t + v["max_minutes"] * 60 + 180:
+        if (
+            not s.get("executor")
+            and s.get("gcp_until", 0) < t + v["max_minutes"] * 60 + 180
+        ):
             return wait("Cloud token too short")
         cost = (
             pool["hourly"]
@@ -337,7 +348,11 @@ def plan(s, v):
             / 3600
             + pool["overhead"]
         )
-        if cost > v["max_usd"] or v["max_usd"] > c["balance"] or not v["max_usd"]:
+        if (
+            cost > v["max_usd"]
+            or (not s.get("budget") and v["max_usd"] > c["balance"])
+            or not v["max_usd"]
+        ):
             return wait("Cloud budget")
     if (
         not candidates
@@ -401,7 +416,11 @@ def reserve(s):
                 drain=False,
             )
         if j["provider"] in ("gce", "run"):
-            s["credits"]["usd"]["balance"] -= j["max_usd"]
+            import limits
+
+            limits.charge(s, j)
+            if not s.get("budget"):
+                s["credits"]["usd"]["balance"] -= j["max_usd"]
             j["artifact_bucket"] = s["pools"][j["pool"]]["bucket"]
         occupied = {x.get("slot", 0) for x in refs(s, rid)}
         available = [
@@ -491,6 +510,9 @@ def summary(s):
         closed=s["closed"],
         colab_connected="colab" in s["vault"],
         gcp_until=s.get("gcp_until", 0),
+        renewable=bool(s.get("executor")),
+        budget=s.get("budget"),
+        halt_paid=s.get("halt_paid", False),
         templates=list(TEMPLATES),
         resources=[
             dict(r, refs=len(refs(s, r["id"]))) for r in s["resources"].values()

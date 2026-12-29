@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id),
       (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
     );
 const icons = {
+  access: "M12 2L3 6v6c0 5 6 9 9 10 3-1 9-5 9-10V6ZM8 12l3 3 5-6",
   data: "M3 3v18h18M6 15l5-6 4 3 6-8",
   machines: "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6",
   costs: "M5 3h14v18l-3-2-4 2-4-2-3 2ZM9 8h6M9 12h6M9 16h2",
@@ -47,6 +48,7 @@ const pages = {
   costs: ["费用归因", "按批次和执行尝试核对预留、估算与实际账单"],
   archives: ["批次归档", "核对每批任务的交付文件与 Drive 回执"],
   events: ["事件日志", "按时间回溯调度决策与执行记录"],
+  access: ["访问管理", "管理接入凭据、付费预算与调度权限"],
   settings: ["系统设置", "管理授权、资源限制与调度策略"],
 };
 const names = { colab: "Colab", run: "Cloud Run", gce: "GCE", demo: "模拟" },
@@ -194,7 +196,7 @@ async function api(path, obj = {}) {
     dismiss();
     $("shell").hidden = true;
     $("gate").hidden = false;
-    $("gate").innerHTML = "<h2>需要 SSH 登录</h2><p>重新打开 console.cmd 获取一次性登录凭证。</p>";
+    await showSignin();
     throw Error("会话已失效");
   }
   const v = await res.json();
@@ -400,7 +402,7 @@ function directory() {
  ${prime("lookup", "查询", "machines")}</div>
  <div class="queryNote" id="mNote"></div><div id="machinesTable"></div></section>
  <div class="twocol">${panel("Colab 额度", pair({ 上次读取: date(s.credits.cu?.at), 余额: s.credits.cu ? s.credits.cu.balance.toFixed(2) + " CU" : "—", 预留后可用: s.forecast.available ? s.forecast.spare.toFixed(2) + " CU" : "—", 实时性: s.credits.cu && now() - s.credits.cu.at <= 150 ? "近期读数" : "需刷新" }), link("refresh", "刷新"))}
- ${panel("Cloud 预算", pair({ 可用预算: rate(s.credits.usd?.balance), 确认时间: date(s.credits.usd?.at), 授权状态: s.gcp_until > now() ? "有效" : "未连接或已过期", 创建权限: s.policy.cloud_enabled && s.policy.allow_create ? "允许申请" : "关闭" }), '<a href="#credits">管理预算</a>')}</div>`;
+ ${panel("Cloud 预算", pair({ 可用预算: rate(s.credits.usd?.balance), 确认时间: date(s.credits.usd?.at), 授权状态: s.renewable ? "自动续期" : s.gcp_until > now() ? "有效" : "未连接或已过期", 创建权限: s.policy.cloud_enabled && s.policy.allow_create ? "允许申请" : "关闭" }), '<a href="#credits">管理预算</a>')}</div>`;
 }
 function machineArgs() {
   const view = machineView,
@@ -990,7 +992,7 @@ function view() {
       return (
         stats() +
         `<div class="twocol">${panel("Colab 计算单元", pair({ 余额采样: date(cu?.at), 活跃分配: cu?.active, 账户速率: cu ? cu.rate.toFixed(2) + " CU/h" : "—", 任务预留: f.held, 可调度额度: f.available ? f.spare.toFixed(2) + " CU" : "—", 预计可运行: f.runtime_hours ? f.runtime_hours + " 小时" : "—", 距下次发放: f.days_to_grant ? f.days_to_grant + " 天" : "—", 日均可用: f.daily_cu ? f.daily_cu + " CU" : "—" }) + actions(btn("grant", "登记发放日"), prime("refresh", "刷新余额", "refresh")), tag(f.stale ? "待刷新" : f.available ? "已采样" : "未读取", f.stale ? "waiting" : "live"))}
- ${panel("Google Cloud 预算", pair({ 授权到期: cloud ? date(s.gcp_until) : "未授权", 剩余预算: u ? "$" + u.balance.toFixed(2) : "未登记", 最近确认: date(u?.at), 赠金到期: date(u?.expires) }) + '<div class="warning">预算由使用者核实并登记，有效窗口为一小时。系统按任务上限预留，实际账单可能延迟。</div>' + actions(prime("credit", "登记预算", "plus")))}</div>` +
+ ${panel("Google Cloud 预算", s.budget ? pair({ 执行身份: s.renewable ? "独立 · 自动续期" : "临时授权", 每次上限: rate(s.budget.job), 每日上限: rate(s.budget.day), 每月上限: rate(s.budget.month) }) + '<a href="#access">管理预算与紧急停止</a>' : pair({ 授权到期: cloud ? date(s.gcp_until) : "未授权", 剩余预算: u ? "$" + u.balance.toFixed(2) : "未登记", 最近确认: date(u?.at), 赠金到期: date(u?.expires) }) + '<div class="warning">预算由使用者核实并登记，有效窗口为一小时。系统按任务上限预留，实际账单可能延迟。</div>' + actions(prime("credit", "登记预算", "plus")))}</div>` +
         panel(
           "用量明细",
           "<p>按批次汇总运行时间和预留量，或按设备、模板查看历史。账户总速率不能精确分摊到单个任务。</p>" +
@@ -1044,6 +1046,8 @@ function view() {
         "<small>最近 100 条</small>",
         "datapanel",
       );
+    case "access":
+      return '<div id="accessBody"></div>';
     case "settings":
       return `<div class="twocol">${panel(
         "调度策略",
@@ -1058,7 +1062,7 @@ function view() {
           "</div><p>开启新建后，任务仍需明确允许申请。关闭开关不会终止已运行任务。</p>" +
           actions(prime("policy", "保存策略")),
       )}
- <div>${panel("Google 授权", pair({ "Colab 与 Drive": s.colab_connected ? "已连接" : "未连接", GCP: cloud ? "有效至 " + date(s.gcp_until) : "未授权" }) + actions(btn("google", s.colab_connected ? "重新授权" : "连接 Google"), btn("cloud_logout", "断开 GCP"), btn("disconnect", "断开个人授权")) + '<p style="margin-top:15px">GCP 需另外从电脑运行 cloud.cmd。断开个人授权会保留独立的只读采集身份。可在原始数据页暂停账单同步。</p>')}
+ <div>${panel("Google 授权", pair({ "Colab 与 Drive": s.colab_connected ? "已连接" : "未连接", GCP: s.renewable ? "自动续期" : cloud ? "有效至 " + date(s.gcp_until) : "未授权" }) + actions(btn("google", s.colab_connected ? "重新授权" : "连接 Google"), btn("cloud_logout", "断开临时令牌"), btn("disconnect", "断开个人授权")) + '<p style="margin-top:15px">断开个人授权会保留独立采集和执行身份。付费任务可在访问管理页紧急停止。可在原始数据页暂停账单同步。</p>')}
  ${panel("受限实机自检", "<p>需空闲队列。单次最多 3 分钟，结束后排空自检实例并恢复调度策略。</p>" + btn("selfcolab", "Colab 自检") + " " + btn("selfrun", "Cloud Run 自检"))}</div></div>`;
   }
 }
@@ -1101,6 +1105,7 @@ function render() {
       credits: btn("sync", "刷新面板", "", "", "refresh"),
     }[route] || "";
   $("content").innerHTML = view();
+  if (route === "access") showAccess().catch(failure);
   if (route === "data") feedRead().catch(failure);
   if (route === "machines") machineStart();
   if (route === "costs") loadCosts().catch(failure);
@@ -1111,7 +1116,8 @@ async function refresh(force = false) {
   refreshing = true;
   try {
     const data = await api("/api/snapshot");
-    if (!force && s && ["settings", "archives", "machines", "costs", "data"].includes(route)) return;
+    if (!force && s && ["settings", "archives", "machines", "costs", "data", "access"].includes(route))
+      return;
     if (
       !force &&
       s &&
@@ -1222,10 +1228,178 @@ const poolForm = (id) => {
   );
   if (id) $("poolid").disabled = true;
 };
+let devices;
+const budgetFields = (p, b = {}) =>
+  ["job", "day", "month", "concurrent"]
+    .map((k, i) =>
+      field(
+        p + k,
+        ["单次上限 · USD", "每天上限 · USD", "每月上限 · USD", "付费并发上限"][i],
+        b[k] ?? (i === 3 ? 1 : 0),
+        "number",
+      ),
+    )
+    .join("");
+const limitsFrom = (p) =>
+  Object.fromEntries(["job", "day", "month", "concurrent"].map((k) => [k, num(p + k)]));
+async function showAccess() {
+  const d = await api("/api/access");
+  if (!$("accessBody")) return;
+  devices = d;
+  const who = (id) => d.clients.find((c) => c.id === id)?.label || "已移除";
+  $("accessBody").innerHTML =
+    `<div class="twocol">${panel("远程 MCP", pair({ "HTTPS 地址": d.origin ? d.origin + "/mcp" : "未部署", 执行身份: d.renewable ? "独立 · 自动续期" : "个人 · 短期授权", 付费调度: d.halted ? "紧急停止" : s.policy.cloud_enabled ? "已开启" : "已关闭", 当前付费并发: d.usage.concurrent }) + actions(btn("entry", "一次性后台链接"), d.halted ? btn("unlock", "解除紧急停止") : btn("halt", "停止付费算力", "", "danger")) + "<p>后台链接 90 秒内有效，仅限本人在可信设备上使用。</p>")}
+ ${panel("付费预算", '<div class="formgrid">' + budgetFields("cap", d.budget) + "</div><p>按 UTC 重置 · 今日预留 " + rate(d.usage.day) + " · 本月预留 " + rate(d.usage.month) + "</p><p>按每次尝试的最大费用预留，重试再次计入。实际费用以云账单为准。</p>" + actions(prime("saveBudget", "保存预算", "check")))}</div>
+ ${panel(
+   "客户端",
+   table(
+     ["客户端", "凭据", "权限", "今日 / 本月预留", "最近调用", "状态", "管理"],
+     d.clients.map((c) => [
+       esc(c.label),
+       esc({ bearer: "令牌", oidc: "Cloud OIDC", oauth: "OAuth" }[c.type]),
+       c.role === "read" ? "只读" : c.paid ? "执行 · 可付费" : "执行 · 禁止付费",
+       rate(c.reserved.day) + " / " + rate(c.reserved.month),
+       date(c.last),
+       c.revoked ? tag("已撤销") : c.expires <= now() ? tag("已过期") : tag("有效", "success"),
+       c.revoked
+         ? "—"
+         : actions(
+             link("aclEdit", "设置", c.id),
+             c.type === "bearer" ? link("rotate", "轮换", c.id) : "",
+             link("revoke", "撤销", c.id),
+           ),
+     ]),
+     "尚未签发客户端",
+   ),
+   prime("aclCreate", "新增令牌", "plus"),
+   "datapanel",
+ )}
+ ${panel(
+   "访问日志",
+   table(
+     ["时间", "客户端", "操作"],
+     d.audit.map((x) => [date(x.at), esc(who(x.id)), esc(x.tool)]),
+   ),
+   "最近 40 次访问",
+   "datapanel",
+ )}`;
+}
+function clientDialog(c) {
+  modal(
+    c ? "客户端权限" : "创建访问令牌",
+    '<div class="formgrid">' +
+      (c ? "<strong>" + esc(c.label) + "</strong>" : field("aclName", "设备名称")) +
+      (c?.type === "oauth"
+        ? esc(c.role)
+        : select("aclRole", "角色", { read: "只读", execute: "执行" }, c?.role)) +
+      tick("aclPaid", "允许 GCP 付费任务", c?.paid) +
+      tick("aclLimit", "同时限制此客户端预算", !!c?.budget) +
+      budgetFields("dev", c?.budget || devices.budget) +
+      "</div><p>只读角色可见项目费用和指标。执行角色可提交任务、管理自身任务。付费限制与全局预算同时生效。</p>" +
+      actions(btn("aclSave", "保存", c?.id || "", "primary")),
+  );
+}
+async function showSecret(action, payload) {
+  const r = await api("/api/" + action, payload);
+  modal(
+    "仅显示一次",
+    "<p>仅保存到可信设备的凭据管理器。不要发送给聊天或提交到仓库。</p>" +
+      json(r.url || r.token) +
+      actions(btn("x", "完成")),
+  );
+  await showAccess();
+}
+async function showSignin() {
+  const gate = $("gate");
+  if (location.protocol !== "https:") {
+    gate.innerHTML = "<h2>需要 SSH 登录</h2><p>重新打开 console.cmd 获取一次性登录凭证。</p>";
+    return;
+  }
+  gate.innerHTML =
+    '<h2>gcompute</h2><div id="ownerLogin"></div><p>使用所有者 Google 账号，或通过已登录的访问管理页获取一次性链接。</p>';
+  const conf = await fetch("/identity").then((r) => r.json());
+  if (conf.client) {
+    const js = document.createElement("script");
+    js.src = "https://accounts.google.com/gsi/client";
+    js.onload = () => {
+      google.accounts.id.initialize({
+        client_id: conf.client,
+        nonce: conf.nonce,
+        callback: async (x) => {
+          try {
+            await api("/login", { credential: x.credential });
+            location.reload();
+          } catch {
+            toast("请使用控制台所有者账号");
+          }
+        },
+      });
+      google.accounts.id.renderButton($("ownerLogin"), { theme: "outline", size: "large" });
+    };
+    document.head.append(js);
+  }
+}
+async function authorizeDevice() {
+  const request = location.hash.slice(7);
+  const r = await api("/api/consent", { request });
+  modal(
+    "授权远程 MCP 客户端",
+    pair({
+      客户端自报名称: r.label,
+      本机回调: r.redirect,
+      申请权限: r.scope === "execute" ? "执行自己的任务及读取项目数据" : "只读项目数据",
+    }) +
+      "<p>仅当你刚刚在本机发起登录时才批准。可在访问管理中随时撤销。</p>" +
+      (r.scope === "execute" ? tick("consentPaid", "允许 GCP 付费任务", false) : "") +
+      actions(btn("x", "拒绝"), prime("allowClient", "批准", "check")),
+  );
+}
 async function handle(k, id) {
   let j = s.jobs.find((x) => x.id === id),
     r = s.resources.find((x) => x.id === id);
   switch (k) {
+    case "aclCreate":
+      return clientDialog();
+    case "aclEdit":
+      return clientDialog(devices.clients.find((c) => c.id === id));
+    case "aclSave": {
+      const c = devices.clients.find((x) => x.id === id);
+      const a = {
+        id,
+        label: c ? c.label : val("aclName"),
+        role: $("aclRole") ? val("aclRole") : c.role,
+        paid: bool("aclPaid"),
+        budget: bool("aclLimit") ? limitsFrom("dev") : null,
+      };
+      return id ? act("set_client", a) : showSecret("issue", a);
+    }
+    case "entry":
+      return showSecret("login_ticket", {});
+    case "rotate":
+      if (confirm("立即作废旧令牌并签发新令牌？")) return showSecret("rotate", { id });
+      return;
+    case "revoke":
+      if (confirm("撤销该客户端并取消其排队任务？正在运行的任务会保留。")) return act("revoke", { id });
+      return;
+    case "saveBudget":
+      return act("set_budget", limitsFrom("cap"));
+    case "halt":
+      if (confirm("停止所有受管付费任务、释放未保护的专属资源并禁止继续派发？正在运行的工作可能丢失。")) {
+        const r = await act("halt", {}, "已阻止新派发，正在核对云端停机状态");
+        if (r.retained.length) modal("保留的受保护资源", json(r.retained));
+      }
+      return;
+    case "unlock":
+      return act("clear_halt", {}, "已解除锁定，请在设置中单独开启付费调度");
+    case "allowClient": {
+      const r = await api("/api/consent", {
+        request: location.hash.slice(7),
+        approve: true,
+        paid: $("consentPaid") && bool("consentPaid"),
+      });
+      location.replace(r.redirect);
+      return;
+    }
     case "feedTab":
       feedTab = id;
       return render();
@@ -1300,6 +1474,7 @@ async function handle(k, id) {
       location.reload();
       return;
     case "google":
+      if (location.protocol === "https:") return toast("Colab 初始绑定请使用本地 console.cmd");
       return location.assign((await api("/google")).url);
     case "next":
     case "prev":
@@ -1600,6 +1775,7 @@ async function start() {
   if (hash === "#connected") toast("已连接 Google");
   navigate();
   await refresh(true);
+  if (hash.startsWith("#oauth=")) await authorizeDevice();
   const info = await fetch("/health").then((r) => r.json());
   $("revision").textContent = info.revision?.slice(0, 7) || "";
   poller = setInterval(() => {

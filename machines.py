@@ -255,12 +255,20 @@ def query(s, op, a):
             [dict(provider="colab", **x) for x in providers.colab("list")], "colab"
         )
     # Only connected and explicitly enrolled projects. Never accept arbitrary URLs or API methods.
-    project = a.get("project") or s.get("cloud_project")
-    check(s.get("gcp_until", 0) > stamp, "Cloud grant expired")
+    project = (
+        a.get("project")
+        or s.get("executor", {}).get("project")
+        or s.get("cloud_project")
+    )
+    check(s.get("executor") or s.get("gcp_until", 0) > stamp, "Cloud grant expired")
     check(
         project
         and project
-        in {s.get("cloud_project"), *(p["project"] for p in s["pools"].values())}
+        in {
+            s.get("executor", {}).get("project"),
+            s.get("cloud_project"),
+            *(p["project"] for p in s["pools"].values()),
+        }
         and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project),
         "select a connected project",
     )

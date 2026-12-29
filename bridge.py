@@ -5,6 +5,14 @@ from pathlib import Path
 
 
 def rpc(op, args=None):
+    if __name__ != "__main__":
+        from access import caller
+        from control import action
+
+        c = caller.get()
+        if not c:
+            raise ValueError("missing caller")
+        return action(op, args or {}, actor=c["id"])
     route = "/ticket" if op == "ticket" else "/api/" + op
     r = requests.post(
         "http://127.0.0.1:8080" + route,
@@ -30,6 +38,10 @@ from mcp.server.fastmcp import FastMCP
 m = FastMCP("gcompute-query" if QUERY_ONLY else "gcompute")
 
 
+READ = set()
+REGISTRY = {}
+
+
 def expose(name):
     public = {
         "feeds.status",
@@ -50,7 +62,16 @@ def expose(name):
     }
     if QUERY_ONLY and name not in public:
         return lambda function: function
-    return m.tool(name=name)
+    if name in public:
+        READ.add(name)
+
+    def register(fn):
+        from pydantic import validate_call
+
+        REGISTRY[name] = validate_call(fn)
+        return m.tool(name=name)(fn)
+
+    return register
 
 
 @expose(name="machines.used")

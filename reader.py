@@ -1,4 +1,4 @@
-"""Separate readout identity. Never reusable for scheduler execution."""
+"""Separate reader and executor credentials, with independent token caches."""
 
 import secrets, threading
 from google.auth import crypt, jwt
@@ -7,25 +7,29 @@ from engine import tx, now, check
 from providers import unseal
 
 _mutex = threading.Lock()
-_token = None
+_tokens = {}
 
 
-def identity():
-    global _token
+def identity(execution=False, force=False):
     with _mutex:
         with tx(True) as s:
-            cfg = s.get("reader")
+            cfg = s.get("executor" if execution else "reader")
             if not cfg:
-                check(s.get("cloud_project"), "No reader or temporary grant")
+                check(
+                    s.get("cloud_project") or execution, "No reader or temporary grant"
+                )
                 check(s.get("gcp_until", 0) > now(), "No reader or temporary grant")
                 return {"project": s.get("cloud_project")}, unseal(s["vault"]["gcp"])
-            key = s["vault"]["meter_identity"]
-        if _token and _token[0] == cfg["audience"] and now() < _token[1]:
+            key = s["vault"]["executor_identity" if execution else "meter_identity"]
+        _token = _tokens.get(execution)
+        if not force and _token and _token[0] == cfg["audience"] and now() < _token[1]:
             return cfg, _token[2]
-        signer = crypt.RSASigner.from_string(unseal(key).encode(), key_id="gc-reader-1")
+        signer = crypt.RSASigner.from_string(
+            unseal(key).encode(), key_id="gc-exec-1" if execution else "gc-reader-1"
+        )
         payload = dict(
             iss=cfg["issuer"],
-            sub="usage-reader",
+            sub="gcompute-executor" if execution else "usage-reader",
             aud=cfg["audience"],
             iat=now(),
             exp=now() + 300,
@@ -62,12 +66,12 @@ def identity():
             )
             r.raise_for_status()
             data = dict(access_token=r.json()["accessToken"], expires_in=1800)
-        _token = (
+        _tokens[execution] = (
             cfg["audience"],
             now() + int(data["expires_in"]) - 120,
             data["access_token"],
         )
-        return cfg, _token[2]
+        return cfg, _tokens[execution][2]
 
 
 def request(method, url, **kw):

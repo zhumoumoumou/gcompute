@@ -78,9 +78,21 @@ def refresh():
 
 
 def gcp(method, url, **kw):
-    with tx(True) as s:
-        check(s.get("gcp_until", 0) > now(), "Cloud grant expired")
-        token = unseal(s["vault"]["gcp"])
+    from reader import identity
+
+    cfg, token = identity(execution=True)
+    if cfg.get("audience"):
+        check(
+            url.startswith(
+                (
+                    "https://run.googleapis.com/v2/projects/" + cfg["project"] + "/",
+                    "https://compute.googleapis.com/compute/v1/projects/"
+                    + cfg["project"]
+                    + "/",
+                )
+            ),
+            "executor project mismatch",
+        )
     res = requests.request(
         method,
         url,
@@ -109,9 +121,11 @@ def storage(pool):
     from google.cloud import storage
     from google.oauth2.credentials import Credentials
 
-    with tx(True) as s:
-        check(s.get("gcp_until", 0) > now(), "Cloud grant expired")
-        token = unseal(s["vault"]["gcp"])
+    from reader import identity
+
+    cfg, token = identity(execution=True)
+    if cfg.get("audience"):
+        check(pool["project"] == cfg["project"], "executor project mismatch")
     return storage.Client(
         project=pool["project"], credentials=Credentials(token)
     ).bucket(pool["bucket"])
@@ -322,6 +336,41 @@ def _provision(j, r, pool):
             project=pool["project"],
         )
     return vm["id"]
+
+
+def cancel_run(r, pool):
+    import re
+
+    check(
+        r["provider"] == "run" and not r.get("borrowed") and not r.get("protected"),
+        "unmanaged",
+    )
+    stem = "projects/{project}/locations/{zone}/".format(**pool)
+    root = "https://run.googleapis.com/v2/"
+    check(
+        re.fullmatch(re.escape(stem) + r"operations/[a-zA-Z0-9_.-]+", r["remote"]),
+        "operation mismatch",
+    )
+    op = gcp("GET", root + r["remote"])
+    if not op:
+        return False
+    name = (op.get("response") or op.get("metadata") or {}).get("name", "")
+    if not re.fullmatch(
+        re.escape(stem + "jobs/" + pool["name"] + "/executions/") + r"[a-z0-9-]+", name
+    ):
+        return False
+    x = gcp("GET", root + name)
+    if not x or x.get("name") != name:
+        return False
+    if x.get("completionTime"):
+        return True
+    gcp("POST", root + name + ":cancel", json={})
+    for _ in range(15):
+        time.sleep(2)
+        x = gcp("GET", root + name)
+        if x and x.get("completionTime"):
+            return True
+    return False
 
 
 def stop(r, pool):

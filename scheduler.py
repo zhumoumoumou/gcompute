@@ -36,6 +36,9 @@ def execute(j):
         r = s["resources"][rid]
         pool = s["pools"].get(r["pool"], {})
     try:
+        if kind in ("run", "gce") and s.get("halt_paid"):
+            finish(j, "cancelled")
+            return
         if not r.get("remote"):
             remote = api.provision(j, r, pool)
             with tx() as s:
@@ -49,6 +52,10 @@ def execute(j):
         with tx() as s:
             live = s["jobs"][j["id"]]
             if live["state"] == "cancel_pending":
+                if kind == "run":
+                    r.update(emergency=True, drain=True)
+                    complete(s, live, "cancel_unconfirmed")
+                    return
                 complete(s, live, "cancelled")
                 return
             live["state"] = "running"
@@ -197,6 +204,8 @@ def expire_windows(s):
     ):
         s.pop("test_window")
         s["policy"].update(window["previous"])
+        if s.get("halt_paid"):
+            s["policy"]["cloud_enabled"] = False
         for i in window["ids"]:
             j = s["jobs"][i]
             if j["state"] == "queued":
@@ -205,6 +214,31 @@ def expire_windows(s):
             if r:
                 r["drain"] = True
         event(s, window["batch"], "test policy restored")
+
+
+def emergency_stop(r, pool):
+    try:
+        if r["provider"] == "gce":
+            ok = api.stop(r, pool)
+        else:
+            ok = api.cancel_run(r, pool)
+    except Exception:
+        ok = False
+    with tx() as s:
+        live = s["resources"][r["id"]]
+        if live.get("remote") != r.get("remote") or live["state"] == "released":
+            return
+        if ok:
+            for j in refs(s, r["id"]):
+                complete(s, j, "cancelled")
+            live.update(state="released", released_at=now())
+        else:
+            live.update(state="unknown", retry_stop=now() + 45)
+        event(
+            s,
+            r["id"],
+            "emergency release confirmed" if ok else "emergency stop pending",
+        )
 
 
 def tick():
@@ -235,6 +269,17 @@ def tick():
             ):
                 complete(s, j, "unknown")
         for r in s["resources"].values():
+            if (
+                r.get("emergency")
+                and r["state"] != "released"
+                and not r.get("borrowed")
+                and not r.get("protected")
+                and r.get("remote")
+            ):
+                if r.get("retry_stop", 0) <= now():
+                    r.update(state="stopping", retry_stop=now() + 150)
+                    todo.append((r, s["pools"][r["pool"]]))
+                continue
             if r["state"] != "ready" or refs(s, r["id"]) or r["protected"]:
                 continue
             if (
@@ -247,7 +292,7 @@ def tick():
                 todo.append((r, s["pools"].get(r["pool"], {})))
         pending = reserve(s)
     for pair in todo:
-        launch(release, *pair)
+        launch(emergency_stop if pair[0].get("emergency") else release, *pair)
     if pending:
         launch(execute, pending)
 

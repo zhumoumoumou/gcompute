@@ -34,13 +34,13 @@ jobs:
           docker build --build-arg REVISION="$GITHUB_SHA" -t "$GCOMPUTE_IMAGE" .
           sh service up --no-build -d
           curl --retry 15 --retry-all-errors --retry-delay 2 --fail http://127.0.0.1:18792/health
-          sh service exec -T app python -m unittest -v test_engine test_io test_readouts test_feeds
+          sh service exec -T app python -m unittest -v test_engine test_io test_readouts test_feeds test_remote
           sh service exec -T app python check.py
           sh service exec -T app python bridge.py credits <<< '{}'
           node --check ui.js
           sh service down
           docker save "$GCOMPUTE_IMAGE" | gzip -1 > gcompute-amd64.tar.gz
-          zip -q gcompute-client.zip client.py console.cmd cloud.cmd README.md
+          zip -q gcompute-client.zip client.py cloud_client.py console.cmd cloud.cmd README.md
           sha256sum gcompute-amd64.tar.gz gcompute-client.zip > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

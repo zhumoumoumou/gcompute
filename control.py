@@ -71,7 +71,22 @@ def start_check(s, provider, pool=""):
     return dict(batch=batch, id=j["id"])
 
 
-def action(op, a, admin=False):
+def action(op, a, admin=False, actor=None):
+    if op in (
+        "access",
+        "issue",
+        "revoke",
+        "rotate",
+        "set_budget",
+        "halt",
+        "clear_halt",
+        "set_client",
+        "login_ticket",
+    ):
+        check(admin, "admin required")
+        import access
+
+        return access.manage(op, a)
     if op == "billing_pause":
         check(admin and type(a.get("paused")) is bool, "dashboard admin required")
         with tx() as s:
@@ -239,13 +254,41 @@ def action(op, a, admin=False):
                 forecast=forecast(s),
                 connected="colab" in s["vault"],
                 cloud_until=s.get("gcp_until", 0),
+                renewable=bool(s.get("executor")),
+                budget=s.get("budget"),
+                reserved=__import__("limits").stats(s),
+                halted=s.get("halt_paid", False),
             )
         if op == "resources":
             return dict(resources=summary(s)["resources"], discovered=s["inventory"])
         if op == "plan":
-            return plan(s, spec(a))
+            return plan(s, dict(spec(a), owner=actor))
         if op == "submit":
-            return submit(s, a)
+            if actor:
+                import limits
+
+                grant = s["clients"][actor]
+                check(
+                    not grant.get("revoked") and grant["role"] in ("execute", "admin"),
+                    "client disabled",
+                )
+                if a.get("provider") in limits.PAID:
+                    check(
+                        grant.get("paid") and not s.get("halt_paid"),
+                        "paid access denied",
+                    )
+                check(
+                    all(
+                        x.get("owner") == actor
+                        for x in s["jobs"].values()
+                        if x["batch"] == a.get("batch")
+                    ),
+                    "batch belongs to another client",
+                )
+            j = submit(s, a)
+            if actor:
+                j["owner"] = actor
+            return j
         if op in ("usage", "profile"):
             out = {}
             for j in s["jobs"].values():
@@ -285,6 +328,8 @@ def action(op, a, admin=False):
             return out
         if op in ("job", "cancel", "resume", "priority", "verify"):
             j = s["jobs"][a["id"]]
+            if actor:
+                check(j.get("owner") == actor, "not your job")
             if op == "job":
                 return dict(j, plan=plan(s, j) if j["state"] == "queued" else None)
             if op == "verify":
@@ -388,6 +433,11 @@ def action(op, a, admin=False):
                 "pool busy",
             )
             cfg = Pool(**a["config"]).model_dump()
+            if s.get("executor"):
+                check(
+                    cfg["project"] == s["executor"]["project"],
+                    "executor project mismatch",
+                )
             s["pools"][a["id"]] = dict(cfg, priced_at=now())
         elif op == "credit":
             balance = float(a["balance"])
@@ -429,9 +479,12 @@ def action(op, a, admin=False):
                 ),
                 "release resources first",
             )
-            meter = s["vault"].get("meter_identity")
             s.update(
-                vault={"meter_identity": meter} if meter else {},
+                vault={
+                    k: v
+                    for k, v in s["vault"].items()
+                    if k in ("meter_identity", "executor_identity")
+                },
                 credits={},
                 inventory=[],
                 gcp_until=0,

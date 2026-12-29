@@ -18,6 +18,44 @@ sh service exec -T app python check.py
 
 Clone on the client as well. With a working SSH alias named `gcompute`, run `python client.py console` (or double-click `console.cmd`). For other names pass `--host ALIAS` or set `GCOMPUTE_HOST`. The client opens the loopback console over SSH and trades a one-use ticket for a session. Leave the tunnel open. Never expose port 18792 publicly. Use a dedicated browser profile if localhost on your computer is shared.
 
+## Remote access
+
+HTTPS is opt-in. Keep the Docker port on loopback. Terminate TLS on a dedicated host, forward only the canonical Host, clear X-Internal and forwarded client headers, disable request logs and buffering, and limit request size and rate. In the operator-controlled scheduler record, set `origin` to the exact HTTPS origin with no trailing slash, `owner_sub` to the verified Google subject and `web_client` to the Google web client ID registered for that origin. Restart the app. Never pass those fields from an unauthenticated form. SSH remains the bootstrap and recovery path.
+
+**访问管理** issues one-time dashboard links (90 seconds), creates and rotates bearer tokens, and revokes clients. A remote client can read project-wide price, machine, cost and telemetry data. Execution clients additionally manage their own tasks. No remote token grants shell or dashboard admin rights. Only grant access to trusted operators of this project. Revocation blocks future requests and cancels queued tasks. In-flight work continues until explicitly stopped.
+
+Point a Streamable HTTP client at `https://YOUR-HOST/mcp`. Supports bearer tokens and browser authorization with dynamic public client registration, loopback callback, S256 PKCE, owner consent and rotating refresh tokens. Scope `read` is the default. Request `execute` to submit jobs, then opt into paid work separately. Example project-local configuration:
+
+```toml
+[mcp_servers.gcompute]
+url = "https://YOUR-HOST/mcp"
+bearer_token_env_var = "GCOMPUTE_TOKEN"
+startup_timeout_sec = 60
+tool_timeout_sec = 180
+```
+
+For OAuth omit the bearer option, set `scopes = ["execute"]` if needed, then use your client's MCP login flow.
+
+### Codex Cloud and CI
+
+Use the standalone Python 3 `cloud_client.py` in the release archive. Set `GCOMPUTE_URL` to the full HTTPS MCP URL. Choose **one** authentication path:
+
+* Store `GCOMPUTE_TOKEN` once as an HTTP secret restricted to the exact HTTPS host. The tool sends the placeholder as a Bearer header. Do not commit credentials to a repository, place them in prompts or log HTTP headers.
+* Use an existing Google OIDC connection, `gcloud` and `GCOMPUTE_CALLER` set to a dedicated Google service-account email. Grant only `roles/iam.serviceAccountOpenIdTokenCreator` on that account to the connected identity. Register the immutable service-account unique ID as an `oidc` client's `sub` in the operator record. The caller account needs no project access. Allow the target host, Google auth endpoints and `iamcredentials.googleapis.com`. All environments sharing that connected identity have the same access. The ID token audience must exactly equal the MCP URL.
+
+```sh
+python cloud_client.py
+python cloud_client.py feeds.status
+python cloud_client.py machines.used '{"limit":5}'
+python cloud_client.py --stdio
+```
+
+### Renewable execution and limits
+
+Use a separate executor trust and service account from the billing reader. `executor` has the same configuration shape as `reader` with a separate issuer and audience, subject `gcompute-executor`, key ID `gc-exec-1` and sealed `vault.executor_identity`. Google access tokens are acquired on demand and refreshed before expiry. Only assign job execution and override permissions on approved Cloud Run jobs, permission to cancel managed executions, queue object viewer/creator on dedicated buckets and the permissions needed for approved GCE templates. Scope actAs to the worker identity. Do not grant IAM administration. The execution identity takes priority over temporary personal grants. Disconnecting a personal grant leaves federated identities intact.
+
+Set recurring per-attempt, UTC day and month budgets and concurrency in **访问管理**. Reservations use the maximum requested amount for each dispatch and retry, even on failure, without automatic refunds. They limit scheduled work and cannot guarantee final invoiced amounts. Emergency stop latches new paid dispatch off, cancels queued work and requests shutdown of managed leases on paid providers. Protected or borrowed resources are retained. Check provider state and the console for unconfirmed shutdowns. Clear the latch and explicitly enable dispatch to resume.
+
 ## MCP
 
 Run `python /absolute/path/client.py mcp --host ALIAS` as a project-local stdio server. Allow a 60-second startup timeout. Authentication is inherited from SSH. An MCP client can use approved templates and manage all tasks in this installation. For different trust boundaries, run separate installations. The web console controls policy and account links.

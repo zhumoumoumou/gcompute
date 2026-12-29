@@ -1253,3 +1253,29 @@ footer {
   color: #727d95;
   font-size: 13px;
 }
+#accessBody p {
+  margin: 14px 0;
+  line-height: 1.75;
+  font-size: 13px;
+}
+#accessBody .details {
+  overflow-wrap: anywhere;
+}
+#accessBody .scroll {
+  max-height: 450px;
+}
+#accessBody .danger {
+  color: #bb2c4c;
+  background: #fff3f6;
+  border-color: #fecdd3;
+}
+#accessBody .actions {
+  flex-wrap: wrap;
+}
+#ownerLogin {
+  margin: 18px auto;
+}
+#gate p {
+  padding: 10px;
+  max-width: 450px;
+}

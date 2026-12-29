@@ -28,6 +28,9 @@ async def lifespan(app):
     import feeds
 
     feeds.init()
+    with tx(True) as s:
+        app.state.origin = s.get("origin", "")
+        app.state.google_client = s.get("web_client", "")
     scheduler.launch(feeds.periodic)
     scheduler.launch(feeds.collect)
     (ROOT / "index.html").read_text()
@@ -43,11 +46,21 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+import remote
+
+remote.attach(app)
+
+
 @app.middleware("http")
 async def guard(req: Request, next):
+    host = req.headers.get("host", "")
+    public = bool(app.state.origin) and "https://" + host == app.state.origin
+    req.state.public = public
+    expected = app.state.origin if public else ORIGIN
     if (
-        req.headers.get("host") not in ("127.0.0.1:18792", "127.0.0.1:8080")
-        or req.headers.get("origin", ORIGIN) != ORIGIN
+        (not public and host not in ("127.0.0.1:18792", "127.0.0.1:8080"))
+        or req.headers.get("origin", expected) != expected
+        or (public and req.url.path in ("/ticket", "/google", "/callback"))
     ):
         return JSONResponse({"error": "origin"}, 403)
     try:
@@ -62,20 +75,22 @@ async def guard(req: Request, next):
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com; frame-src https://accounts.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         }
     )
     return res
 
 
 def local(req):
-    return req.client.host == "127.0.0.1" and secrets.compare_digest(
-        req.headers.get("x-internal", ""), app.state.key
+    return (
+        not req.state.public
+        and req.client.host == "127.0.0.1"
+        and secrets.compare_digest(req.headers.get("x-internal", ""), app.state.key)
     )
 
 
 def browser(req):
-    token = req.cookies.get("gc", "")
+    token = req.cookies.get("__Host-gc" if req.state.public else "gc", "")
     if not token:
         return False
     with tx(True) as s:
@@ -100,6 +115,22 @@ def stylesheet():
     return FileResponse(ROOT / "ui.css", media_type="text/css")
 
 
+@app.get("/identity")
+def login_config(req: Request):
+    remote.endpoint(req)
+    nonce = secrets.token_urlsafe(32)
+    r = JSONResponse(dict(client=app.state.google_client, nonce=nonce))
+    r.set_cookie(
+        "__Host-nonce",
+        nonce,
+        max_age=300,
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    return r
+
+
 @app.get("/health")
 def health():
     with tx(True):
@@ -121,7 +152,37 @@ def ticket(req: Request):
 
 @app.post("/login")
 def login(req: Request, payload: dict):
-    if tickets.pop(payload.get("ticket", ""), 0) < now():
+    import access
+
+    ticket = payload.get("ticket", "")
+    if req.state.public:
+        if req.headers.get("x-gc") != "1":
+            raise HTTPException(403)
+        if payload.get("credential"):
+            try:
+                claims = access.google_id(
+                    payload["credential"], app.state.google_client
+                )
+                with tx(True) as s:
+                    check(
+                        s.get("owner_sub")
+                        and claims["sub"] == s["owner_sub"]
+                        and claims.get("nonce")
+                        and secrets.compare_digest(
+                            claims["nonce"], req.cookies.get("__Host-nonce", "")
+                        ),
+                        "owner only",
+                    )
+            except Exception:
+                raise HTTPException(403)
+        else:
+            with tx() as s:
+                if (
+                    not ticket
+                    or s.setdefault("entry", {}).pop(access.sha(ticket), 0) < now()
+                ):
+                    raise HTTPException(403)
+    elif tickets.pop(ticket, 0) < now():
         raise HTTPException(403)
     key = secrets.token_urlsafe(32)
     with tx() as s:
@@ -131,7 +192,16 @@ def login(req: Request, payload: dict):
                 table.pop(k)
         table[hashlib.sha256(key.encode()).hexdigest()] = now() + 28800
     res = JSONResponse({"ok": True})
-    res.set_cookie("gc", key, httponly=True, samesite="lax", max_age=28800)
+    res.set_cookie(
+        "__Host-gc" if req.state.public else "gc",
+        key,
+        secure=req.state.public,
+        httponly=True,
+        samesite="lax",
+        max_age=28800,
+    )
+    if req.state.public:
+        res.delete_cookie("__Host-nonce", secure=True)
     return res
 
 
@@ -139,7 +209,7 @@ def login(req: Request, payload: dict):
 def logout(req: Request):
     if req.headers.get("x-gc") != "1":
         raise HTTPException(403)
-    token = req.cookies.get("gc", "")
+    token = req.cookies.get("__Host-gc" if req.state.public else "gc", "")
     flows.pop(token, None)
     with tx() as s:
         s.setdefault("web_sessions", {}).pop(
@@ -210,6 +280,10 @@ def call(req: Request, op: str, payload: dict):
     if not (ssh or user):
         raise HTTPException(403)
     try:
+        if op == "consent" and user:
+            return remote.consent(payload)
+        if req.state.public and op == "cloud_login":
+            raise HTTPException(403)
         return action(op, payload, admin=user or (ssh and op == "cloud_login"))
     except (ValueError, KeyError, TypeError) as e:
         msg = (
