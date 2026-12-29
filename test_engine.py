@@ -178,9 +178,11 @@ class Case(unittest.TestCase):
 
         b = Bucket()
         execute(
-            b, "a", dict(spec(self.a), lease="a", id="test", expires=now() + 20), None
+            b, "a", dict(submit(self.s, self.a), lease="a", expires=now() + 20), None
         )
-        self.assertIn("python", json.loads(b.d["a.receipt"])["result"])
+        receipt = json.loads(b.d["a.receipt"])
+        self.assertNotIn("error", receipt)
+        self.assertIn("python", receipt["result"])
 
     def test_temporary_policy(self):
         from control import start_check
