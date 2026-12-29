@@ -12,6 +12,10 @@ def launch(fn, *args):
 
 
 def finish(j, state, receipt=None):
+    if receipt and "_samples" in receipt:
+        import feeds
+
+        feeds.ingest_samples(j, receipt)
     with tx() as s:
         live = s["jobs"][j["id"]]
         if live["lease"] != j["lease"] or live["state"] in FINAL:
@@ -49,6 +53,10 @@ def execute(j):
                 return
             live["state"] = "running"
             live["running_at"] = now()
+            if kind in ("gce", "run"):
+                live["cloud_location"] = pool["zone"]
+                live["cloud_name"] = pool["name"]
+                live["cloud_project"] = pool["project"]
             event(s, j["id"], "running")
         seconds = j["max_minutes"] * 60
         end = min(j["started"] + seconds, j["deadline"] or 2**40)
@@ -76,12 +84,24 @@ def execute(j):
                     q.put(api.colab("exec", r, code=api.colab_code(j), seconds=seconds))
                 else:
                     stem = api.remote_request(j, r, pool)
-                    while now() < end:
-                        result = api.poll(j, r, pool, stem)
-                        if result is not None:
-                            q.put(result)
-                            return
-                        time.sleep(6)
+                    done = threading.Event()
+
+                    def sample_worker():
+                        attempt = dict(j)
+                        while not done.wait(45):
+                            api.collect_worker(attempt, pool, stem)
+                        api.collect_worker(attempt, pool, stem)
+
+                    launch(sample_worker)
+                    try:
+                        while now() < end:
+                            result = api.poll(j, r, pool, stem)
+                            if result is not None:
+                                q.put(result)
+                                return
+                            time.sleep(6)
+                    finally:
+                        done.set()
             except Exception:
                 q.put(None)
 

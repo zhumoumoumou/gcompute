@@ -7,7 +7,7 @@ p = argparse.ArgumentParser()
 p.add_argument(
     "--query-only",
     action="store_true",
-    help="Expose only machine discovery, plans, credits and costs in MCP",
+    help="Expose only discovery, plans, prices, credits, billing and metrics in MCP",
 )
 p.add_argument(
     "action", choices=["console", "mcp", "cloud", "check"], nargs="?", default="console"

@@ -6,6 +6,7 @@ import hashlib, os, json, subprocess, sys, time, shutil, signal
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import requests
+from sampling import Sampler
 from google.cloud import storage
 from google.api_core.exceptions import PreconditionFailed
 
@@ -71,6 +72,25 @@ def execute(bucket, name, item, slot, warm=None):
     except PreconditionFailed:
         return
     receipt = {"lease": item["lease"], "code_sha": item["code_sha"]}
+
+    def publish(rows):
+        if not rows:
+            return
+        bucket.blob(name + ".samples-" + str(rows[-1]["time_ms"])).upload_from_string(
+            json.dumps(dict(lease=item["lease"], rows=rows)),
+            if_generation_match=0,
+            timeout=5,
+            retry=None,
+        )
+
+    with Sampler(slot, sink=publish):
+        compute(item, slot, warm, bucket, name, receipt)
+    bucket.blob(name + ".receipt").upload_from_string(
+        json.dumps(receipt), if_generation_match=0
+    )
+
+
+def compute(item, slot, warm, bucket, name, receipt):
     proc = None
     try:
         src = {p.stem: p.read_text() for p in (ROOT / "templates").glob("*.py")}[
@@ -107,9 +127,6 @@ def execute(bucket, name, item, slot, warm=None):
                         or bucket.blob(name + ".cancel").exists()
                     ),
                 )
-            )
-            bucket.blob(name + ".receipt").upload_from_string(
-                json.dumps(receipt), if_generation_match=0
             )
             return
         if warm:
@@ -148,9 +165,6 @@ def execute(bucket, name, item, slot, warm=None):
         if proc and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
-    bucket.blob(name + ".receipt").upload_from_string(
-        json.dumps(receipt), if_generation_match=0
-    )
 
 
 def main():

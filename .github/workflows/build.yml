@@ -34,7 +34,7 @@ jobs:
           docker build --build-arg REVISION="$GITHUB_SHA" -t "$GCOMPUTE_IMAGE" .
           sh service up --no-build -d
           curl --retry 15 --retry-all-errors --retry-delay 2 --fail http://127.0.0.1:18792/health
-          sh service exec -T app python -m unittest -v test_engine test_io test_readouts
+          sh service exec -T app python -m unittest -v test_engine test_io test_readouts test_feeds
           sh service exec -T app python check.py
           sh service exec -T app python bridge.py credits <<< '{}'
           node --check ui.js

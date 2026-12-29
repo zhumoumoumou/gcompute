@@ -209,6 +209,9 @@ class Case(unittest.TestCase):
             b, "a", dict(submit(self.s, self.a), lease="a", expires=now() + 20), None
         )
         receipt = json.loads(b.d["a.receipt"])
+        metrics = [json.loads(v) for k, v in b.d.items() if k.startswith("a.samples-")]
+        self.assertEqual(metrics[0]["lease"], "a")
+        self.assertGreaterEqual(len(metrics[0]["rows"]), 2)
         self.assertNotIn("error", receipt)
         self.assertIn("python", receipt["result"])
 

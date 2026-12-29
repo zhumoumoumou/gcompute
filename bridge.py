@@ -32,6 +32,14 @@ m = FastMCP("gcompute-query" if QUERY_ONLY else "gcompute")
 
 def expose(name):
     public = {
+        "feeds.status",
+        "prices.skus",
+        "prices.calculate",
+        "prices.get",
+        "costs.lines",
+        "metrics.samples",
+        "metrics.attempts",
+        "metrics.cloud",
         "machines.used",
         "machines.search",
         "machines.live",
@@ -130,14 +138,110 @@ def live_machines(
     )
 
 
+@expose(name="feeds.status")
+def feed_status() -> dict:
+    """Data freshness, last success, latest BigQuery export, reader status and sample counts. No refresh or billable query."""
+    return rpc("feed_status")
+
+
+@expose(name="prices.skus")
+def sku_rows(
+    service: str = "compute",
+    q: str = "",
+    region: str = "",
+    usage_type: str = "",
+    sku_id: str = "",
+    offset: int = 0,
+    limit: int = 20,
+) -> dict:
+    """Raw Google Cloud Catalog v1 list rows including all tiers/units. service: compute, run, storage, network, bigquery. Exact region and usage_type (OnDemand/Preemptible). q is AND terms. Refreshes every 6h. Pages 1–100."""
+    return rpc("price_rows", locals())
+
+
+@expose(name="prices.get")
+def price_get(sku_id: str) -> dict:
+    """Live Google public SKU price by ID, USD. Returns provider response, not a machine total."""
+    return rpc("price_live", locals())
+
+
+@expose(name="prices.calculate")
+def component_cost(parts: list[dict], region: str = "") -> dict:
+    """Multiply explicit flat catalog rates by usage. Supply [{sku_id,quantity,unit}], e.g. unit h or GiBy.h. Includes only supplied quantities. No ranking."""
+    return rpc("price_components", locals())
+
+
+@expose(name="costs.lines")
+def billing_rows(
+    since: int = 0,
+    until: int = 0,
+    invoice_month: str = "",
+    sku_id: str = "",
+    service_id: str = "",
+    region: str = "",
+    resource: str = "",
+    currency: str = "",
+    offset: int = 0,
+    limit: int = 25,
+) -> dict:
+    """Raw project billing rows from the authorized BigQuery view. Usage start [since,until) in Unix seconds. Signed credits, corrections, original currency and units. No CSV or estimates."""
+    return rpc("billing_rows", locals())
+
+
+@expose(name="metrics.samples")
+def metric_rows(
+    source: str = "",
+    resource_id: str = "",
+    job_id: str = "",
+    attempt: int = 0,
+    since_ms: int = 0,
+    until_ms: int = 0,
+    offset: int = 0,
+    limit: int = 30,
+) -> dict:
+    """Raw samples + interval deltas since/until in Unix milliseconds. Sources: controller, colab_account, colab, gce, run. Empty means no sample. Counters may be shared."""
+    return rpc("metric_rows", locals())
+
+
+@expose(name="metrics.attempts")
+def metric_jobs(
+    provider: str = "",
+    batch: str = "",
+    job_id: str = "",
+    resource_id: str = "",
+    attempt: int = 0,
+    offset: int = 0,
+    limit: int = 50,
+) -> dict:
+    """Raw lifecycle timestamps per attempt, runtime, memory and task counters from existing receipts, without parameters or output content."""
+    return rpc("metric_jobs", locals())
+
+
+@expose(name="metrics.cloud")
+def cloud_metrics(
+    resource_id: str,
+    metric: str = "",
+    since: int = 0,
+    until: int = 0,
+    cursor: str = "",
+    limit: int = 50,
+) -> dict:
+    """Raw Google Monitoring points for managed GCE or Run resource. Blank metric lists supported names. Use Unix seconds, up to 24h; reuse the same interval with nextPageToken as cursor."""
+    return rpc("metrics_cloud", locals())
+
+
 @expose(name="costs.report")
 def cost_report(
-    batch: str = "", job_id: str = "", resource_id: str = "", include_demo: bool = False
+    batch: str = "",
+    job_id: str = "",
+    resource_id: str = "",
+    include_demo: bool = False,
+    source: str = "auto",
 ) -> dict:
-    """Read attempt-level CU estimates, USD reservations, imported charges, credits and unmatched lines. No billing changes."""
+    """Read CU estimates and USD attribution. source=auto prefers synced USD rows over manual. Select bigquery/manual explicitly to avoid double counting."""
     return rpc(
         "costs",
         dict(
+            source=source,
             batch=batch,
             job_id=job_id,
             resource_id=resource_id,

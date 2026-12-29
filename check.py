@@ -17,6 +17,16 @@ a = s.post(
 assert s.post(base + "/login", json=a).ok
 assert not s.post(base + "/login", json=a).ok
 assert s.post(base + "/api/snapshot", json={}).ok
+for op in (
+    "feed_status",
+    "price_rows",
+    "metric_rows",
+    "metric_jobs",
+    "billing_rows",
+    "costs",
+):
+    r = s.post(base + "/api/" + op, json={})
+    assert r.ok and "vault" not in r.json(), op
 assert not s.post(
     base + "/api/snapshot", json={}, headers={"origin": "https://invalid.example"}
 ).ok

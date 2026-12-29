@@ -215,6 +215,8 @@ def report(s, batch="", job_id="", resource_id="", include_demo=False):
         rows.append(row)
     return dict(
         currency="USD",
+        source=s.get("ledger_source", "manual"),
+        non_usd_excluded=s.get("non_usd", 0),
         as_of=now(),
         attempts=sorted(rows, key=lambda x: -x["started"]),
         totals=charges(ledger),
@@ -238,5 +240,5 @@ def report(s, batch="", job_id="", resource_id="", include_demo=False):
             for x in ledger
             if x["scope"] != "attempt"
         ],
-        note="Imported lines only. Missing is not zero. Shared resource charges are not duplicated across jobs. CU is an estimate.",
+        note="One source only. Missing is not zero. Shared resource charges are not duplicated across jobs. CU is an estimate.",
     )

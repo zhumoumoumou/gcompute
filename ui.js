@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id),
       (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
     );
 const icons = {
+  data: "M3 3v18h18M6 15l5-6 4 3 6-8",
   machines: "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6",
   costs: "M5 3h14v18l-3-2-4 2-4-2-3 2ZM9 8h6M9 12h6M9 16h2",
   home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
@@ -42,7 +43,8 @@ const pages = {
   resources: ["计算实例", "查看实例占用、租约引用和保护状态"],
   pools: ["资源池", "登记已有的 GCE 实例模板与 Cloud Run 作业"],
   credits: ["额度与用量", "分别管理 Colab 计算单元和 Google Cloud 预算"],
-  costs: ["费用归因", "按批次和执行尝试核对预留、估算与已导入账单"],
+  data: ["原始数据", "核对云端价格、账单、运行指标与同步时间"],
+  costs: ["费用归因", "按批次和执行尝试核对预留、估算与实际账单"],
   archives: ["批次归档", "核对每批任务的交付文件与 Drive 回执"],
   events: ["事件日志", "按时间回溯调度决策与执行记录"],
   settings: ["系统设置", "管理授权、资源限制与调度策略"],
@@ -550,6 +552,228 @@ function chooseMachine(i, pin) {
     }
   }
 }
+
+const feedTabs = {
+  price_rows: "价格目录",
+  billing_rows: "账单明细",
+  metric_rows: "运行采样",
+  metric_jobs: "执行记录",
+  feed_status: "数据源",
+};
+const feedServices = {
+  compute: "Compute Engine",
+  run: "Cloud Run",
+  storage: "Cloud Storage",
+  network: "Networking",
+  bigquery: "BigQuery",
+};
+let feedTab = "price_rows",
+  feedSeq = 0,
+  feedList = [],
+  feedStatus,
+  feedLast;
+function feedPanel() {
+  const v = feedTab;
+  const fields = {
+    price_rows:
+      select("fService", "服务", feedServices) +
+      field("fRegion", "区域", "", "text", "如 us-central1") +
+      field("fQ", "描述或 SKU ID", "", "search", "如 L4 Spot"),
+    billing_rows:
+      field("fMonth", "账单月份", "", "text", "YYYYMM") +
+      field("fSku", "SKU ID") +
+      field("fRegion", "区域"),
+    metric_rows:
+      select("fSource", "采集端", {
+        "": "全部",
+        controller: "调度服务",
+        colab_account: "Colab 账户",
+        colab: "Colab",
+        gce: "GCE",
+        run: "Cloud Run",
+      }) +
+      field("fRid", "实例 ID") +
+      field("fJob", "任务 ID"),
+    metric_jobs: field("fBatch", "批次") + field("fRid", "实例 ID") + field("fJob", "任务 ID"),
+  };
+  return `<section class="panel datapanel directory"><div class="filters switches">${Object.entries(
+    feedTabs,
+  )
+    .map(([k, t]) => btn("feedTab", t, k, k === v ? "selected" : "link"))
+    .join("")}</div>
+ <div class="filters">${fields[v] || "<strong>数据同步状态</strong>"}${prime("feedRead", v === "feed_status" ? "刷新状态" : "查询", v === "feed_status" ? "refresh" : "machines")}</div>
+ <div class="queryNote" id="feedNote"></div><div id="feedRows"></div></section>`;
+}
+function feedParams() {
+  if (feedTab === "price_rows") {
+    const q = val("fQ");
+    return {
+      service: val("fService"),
+      region: val("fRegion"),
+      ...(/^[0-9a-f]{4}(-[0-9a-f]{4}){2}$/i.test(q) ? { sku_id: q } : { q }),
+    };
+  }
+  if (feedTab === "billing_rows")
+    return { invoice_month: val("fMonth"), sku_id: val("fSku").toUpperCase(), region: val("fRegion") };
+  if (feedTab === "feed_status") return {};
+  return {
+    resource_id: val("fRid"),
+    job_id: val("fJob"),
+    ...(feedTab === "metric_rows" ? { source: val("fSource") } : { batch: val("fBatch") }),
+  };
+}
+function listRate(r) {
+  const e = r.pricingInfo?.at(-1)?.pricingExpression,
+    tiers = e?.tieredRates,
+    p = tiers?.[0]?.unitPrice;
+  if (tiers?.length > 1) return esc(tiers.length + " 档阶梯价");
+  return p
+    ? "$" +
+        (Number(p.units || 0) + Number(p.nanos || 0) / 1e9).toFixed(9).replace(/\.?0+$/, "") +
+        " / " +
+        esc(e.usageUnit)
+    : "—";
+}
+async function feedRead(offset = 0, params = feedParams()) {
+  const v = feedTab,
+    seq = ++feedSeq;
+  $("feedRows").innerHTML = empty("正在读取…");
+  const [st, data] = await Promise.all([
+    api("/api/feed_status"),
+    v === "feed_status" ? null : api("/api/" + v, { ...params, offset, limit: 25 }),
+  ]).catch((e) => {
+    if (seq === feedSeq && $("feedRows")) $("feedRows").innerHTML = empty(reason(e.message));
+    throw e;
+  });
+  if (seq !== feedSeq || !$("feedRows")) return;
+  feedLast = params;
+  feedStatus = st;
+  let heads,
+    rows,
+    note,
+    msg = "没有匹配的记录";
+  feedList = data?.rows || [];
+  const detail = (i) => link("feedDetail", "原始数据", i);
+  if (v === "price_rows") {
+    note =
+      "Google 公开目录价 · 上次同步 " +
+      date(data.feed.success_at) +
+      (data.stale ? " · 数据待刷新" : "") +
+      " · 单项价格未包含整机其他费用。点击实时价直接查询 Google。";
+    heads = ["计费项", "SKU", "计费类型", "美元单价", "查询"];
+    rows = feedList.map((r, i) => [
+      esc(r.description),
+      esc(r.skuId),
+      esc(r.category?.usageType),
+      listRate(r),
+      actions(link("liveRate", "实时价", i), detail(i)),
+    ]);
+  } else if (v === "billing_rows") {
+    note =
+      "BigQuery · " +
+      (st.billing_paused ? "已暂停" : st.billing_configured ? "每小时同步" : "未配置") +
+      " · " +
+      (st.billing_rows ? "最近导出 " + st.latest_export : "尚未收到项目账单，费用未知") +
+      " · 抵扣保留原始正负号";
+    heads = ["开始时间", "计费项", "区域", "用量", "原价", "抵扣", ""];
+    rows = feedList.map((r, i) => [
+      esc(r.usage_start_time),
+      esc(r.sku_name),
+      esc(r.region || "—"),
+      esc(r.usage_amount + " " + r.usage_unit),
+      esc(r.cost + " " + r.currency),
+      esc((r.credits || []).map((x) => x.amount).join(" / ") || "—"),
+      detail(i),
+    ]);
+    if (!st.billing_rows) msg = "等待详细费用导出。可在「数据源」核对同步状态。";
+  } else if (v === "metric_rows") {
+    note = "保留 30 天 · 主机、网络和 GPU 可能由多个任务共享。相邻样本可计算速率，缺测项留空。";
+    heads = ["采样时间", "来源", "任务 / 尝试", "读数摘要", ""];
+    rows = feedList.map((r, i) => {
+      const x = r.raw,
+        t = r.rates;
+      const bits = [
+        [x.balance_cu, "CU"],
+        [x.cu_per_hour, "CU/h"],
+        [t.cpu_cores, "核"],
+        [t.host_busy_pct, "% CPU"],
+        [x.cgroup_memory_bytes != null ? (x.cgroup_memory_bytes / 1048576).toFixed(1) : null, "MiB RAM"],
+        ...Object.entries(x)
+          .filter(([k]) => /^gpu\d+_busy_pct$/.test(k))
+          .map(([k, v]) => [v, "% " + k.split("_")[0].toUpperCase()]),
+        [t.net_rx_bytes_per_s, "B/s ↓"],
+        [t.net_tx_bytes_per_s, "B/s ↑"],
+      ];
+      return [
+        date(x.time_ms / 1000),
+        esc({ controller: "调度服务", colab_account: "Colab 账户", ...names }[r.source] || r.source),
+        r.job_id ? esc(r.job_id + " / " + r.attempt) : "—",
+        esc(
+          bits
+            .filter((b) => b[0] != null)
+            .map((b) => b.join(" "))
+            .join(" · ") || "—",
+        ),
+        detail(i),
+      ];
+    });
+  } else if (v === "metric_jobs") {
+    note = "调度时间和任务回执 · 点击云监控读取该资源的 Google 原始时间序列";
+    heads = ["开始时间", "任务 / 尝试", "实例", "执行端", "状态", "查询"];
+    rows = feedList.map((r, i) => [
+      date(r.started),
+      esc(r.job_id + " / " + r.attempt),
+      esc(r.resource_id || "—"),
+      provider(r.provider),
+      badge(r.state),
+      actions(["gce", "run"].includes(r.provider) ? link("cloudSeries", "云监控", i) : "", detail(i)),
+    ]);
+  } else {
+    note =
+      { dedicated: "独立只读身份", temporary: "临时授权", disconnected: "未连接" }[st.mode] +
+      " · " +
+      (st.project || "—") +
+      " · 已收到账单 " +
+      st.billing_rows +
+      " 行 · 运行采样 " +
+      st.samples +
+      " 条" +
+      (st.max_bytes_per_sync ? " · 每次账单查询上限 " + st.max_bytes_per_sync / 1048576 + " MiB" : "");
+    heads = ["来源", "状态", "上次成功", "本轮读取行数", "周期", "管理"];
+    rows = Object.entries(st.interval_seconds).map(([k, sec]) => {
+      const b = k === "billing",
+        x = st.feeds[k] || {};
+      return [
+        b ? "详细费用" : feedServices[k.split(".")[1]],
+        b && st.billing_paused
+          ? tag("暂停", "waiting")
+          : x.status === "error"
+            ? tag(x.error, "bad")
+            : x.status === "running"
+              ? tag("同步中", "live")
+              : x.success_at
+                ? b && !st.billing_rows
+                  ? tag("等待账单", "waiting")
+                  : tag("正常", "success")
+                : tag("待同步"),
+        date(x.success_at),
+        safeNum(x.rows_read),
+        sec / 3600 + " 小时",
+        actions(
+          b && !st.billing_configured ? "未配置" : link("feedSync", "立即同步", k),
+          b && st.billing_configured
+            ? link("billPause", st.billing_paused ? "恢复定时" : "暂停定时")
+            : "",
+        ),
+      ];
+    });
+  }
+  $("feedNote").textContent = note;
+  $("feedRows").innerHTML =
+    table(heads, rows, msg) +
+    `<div class="pager"><small>${data ? (rows.length ? "第 " + (offset + 1) + "–" + (offset + rows.length) + " 条" : "") : "状态更新于 " + date(st.as_of)}</small>${offset ? link("feedPage", "上一页", offset - 25) : ""}${data?.next_offset != null ? link("feedPage", "下一页", data.next_offset) : ""}${link("feedInfo", "同步详情")}</div>`;
+}
+
 const catNames = {
   cpu: "CPU",
   ram: "系统内存",
@@ -559,16 +783,20 @@ const catNames = {
   other: "其他",
 };
 function costPage() {
-  return `<div class="panel filters">${select("billBatch", "批次", { "": "全部批次", ...Object.fromEntries([...new Set(s.jobs.map((x) => x.batch))].map((b) => [b, b])) })}${field("billRid", "实例 ID", "", "text", "可选")}${btn("readCosts", "查询", "", "primary", "refresh")}</div><div id="billBody"></div>`;
+  return `<div class="panel filters">${select("billBatch", "批次", { "": "全部批次", ...Object.fromEntries([...new Set(s.jobs.map((x) => x.batch))].map((b) => [b, b])) })}${field("billRid", "实例 ID", "", "text", "可选")}${select("billSource", "账单来源", { auto: "自动 · 优先同步", bigquery: "BigQuery", manual: "手工导入" })}${btn("readCosts", "查询", "", "primary", "refresh")}</div><div id="billBody"></div>`;
 }
 async function loadCosts() {
-  const data = await api("/api/costs", { batch: val("billBatch"), resource_id: val("billRid") });
+  const data = await api("/api/costs", {
+    source: val("billSource"),
+    batch: val("billBatch"),
+    resource_id: val("billRid"),
+  });
   if (!$("billBody")) return;
   reportData = data;
   const t = data.totals;
   let cards = `<div class="stats">${stat("credits", "账单原价", rate(t.gross_usd), "", t.lines + " 条已导入明细", "#fff", "#fff", true)}
- ${stat("check", "已抵扣", rate(t.credit_usd), "", "按导入折抵记录", "#119f8f", "#dff7f3")}
- ${stat("costs", "账单净额", rate(t.net_usd), "", "不含未导入的费用", "#327ae6", "#eaf3ff")}
+ ${stat("check", "已抵扣", rate(t.credit_usd), "", "按账单抵扣记录", "#119f8f", "#dff7f3")}
+ ${stat("costs", "账单净额", rate(t.net_usd), "", "仅含已收到账单", "#327ae6", "#eaf3ff")}
  ${stat("bolt", "Colab 估算", data.estimated_cu == null ? "—" : Number(data.estimated_cu.toFixed(4)), "CU", data.missing_cu ? "缺少 " + data.missing_cu + " 次读数" : "单独计量，不折算为美元", "#7754e5", "#f0eaff")}</div>`;
   const groups = table(
     ["批次", "原价", "抵扣", "净额", "共享明细"],
@@ -595,6 +823,7 @@ async function loadCosts() {
     ]),
   );
   $("billBody").innerHTML =
+    `<p class="billSource">${data.source === "bigquery" ? "BigQuery 自动同步" : t.lines ? "手工导入" : "未收到账单，实际费用未知"}${data.non_usd_excluded ? " · 已排除 " + data.non_usd_excluded + " 行非美元记录" : ""} · <a href="#data">查看原始数据</a></p>` +
     cards +
     `<div class="twocol">${panel("按费用项汇总", t.lines ? pair(Object.fromEntries(Object.entries(t.category_usd).map(([k, v]) => [catNames[k], rate(v)]))) : empty("尚无对应账单，未入账金额显示为 —"))}${panel("预留与归属", pair({ 累计预留上限: rate(data.reserved_usd), 共享账单行: t.shared, 未匹配账单行: t.unassigned }) + '<p style="margin-top:14px">预留上限不代表实付。共享费用只记一次，不重复分到多个任务。</p>')}</div>` +
     panel("批次费用", groups, "", "datapanel") +
@@ -665,6 +894,8 @@ function view() {
     u = s.credits.usd,
     cloud = s.gcp_until > now();
   switch (route) {
+    case "data":
+      return feedPanel();
     case "machines":
       return directory();
     case "costs":
@@ -827,7 +1058,7 @@ function view() {
           "</div><p>开启新建后，任务仍需明确允许申请。关闭开关不会终止已运行任务。</p>" +
           actions(prime("policy", "保存策略")),
       )}
- <div>${panel("Google 授权", pair({ "Colab 与 Drive": s.colab_connected ? "已连接" : "未连接", GCP: cloud ? "有效至 " + date(s.gcp_until) : "未授权" }) + actions(btn("google", s.colab_connected ? "重新授权" : "连接 Google"), btn("cloud_logout", "断开 GCP"), btn("disconnect", "全部断开")) + '<p style="margin-top:15px">GCP 需另外从电脑运行 cloud.cmd。断开仅清除本服务保存的授权。</p>')}
+ <div>${panel("Google 授权", pair({ "Colab 与 Drive": s.colab_connected ? "已连接" : "未连接", GCP: cloud ? "有效至 " + date(s.gcp_until) : "未授权" }) + actions(btn("google", s.colab_connected ? "重新授权" : "连接 Google"), btn("cloud_logout", "断开 GCP"), btn("disconnect", "断开个人授权")) + '<p style="margin-top:15px">GCP 需另外从电脑运行 cloud.cmd。断开个人授权会保留独立的只读采集身份。可在原始数据页暂停账单同步。</p>')}
  ${panel("受限实机自检", "<p>需空闲队列。单次最多 3 分钟，结束后排空自检实例并恢复调度策略。</p>" + btn("selfcolab", "Colab 自检") + " " + btn("selfrun", "Cloud Run 自检"))}</div></div>`;
   }
 }
@@ -870,6 +1101,7 @@ function render() {
       credits: btn("sync", "刷新面板", "", "", "refresh"),
     }[route] || "";
   $("content").innerHTML = view();
+  if (route === "data") feedRead().catch(failure);
   if (route === "machines") machineStart();
   if (route === "costs") loadCosts().catch(failure);
   draw();
@@ -879,7 +1111,7 @@ async function refresh(force = false) {
   refreshing = true;
   try {
     const data = await api("/api/snapshot");
-    if (!force && s && ["settings", "archives", "machines", "costs"].includes(route)) return;
+    if (!force && s && ["settings", "archives", "machines", "costs", "data"].includes(route)) return;
     if (
       !force &&
       s &&
@@ -994,6 +1226,44 @@ async function handle(k, id) {
   let j = s.jobs.find((x) => x.id === id),
     r = s.resources.find((x) => x.id === id);
   switch (k) {
+    case "feedTab":
+      feedTab = id;
+      return render();
+    case "feedRead":
+      return feedRead();
+    case "feedPage":
+      return feedRead(Number(id), feedLast);
+    case "feedInfo":
+      return modal("同步详情", json(feedStatus));
+    case "feedDetail":
+      return modal(feedTabs[feedTab], json(feedList[id]));
+    case "liveRate":
+      return modal("Google 实时单价", json(await api("/api/price_live", { sku_id: feedList[id].skuId })));
+    case "cloudSeries": {
+      const resource_id = feedList[id].resource_id;
+      const r = await api("/api/metrics_cloud", { resource_id });
+      return modal(
+        "Cloud Monitoring",
+        select("seriesType", "指标", Object.fromEntries(r.metrics.map((m) => [m, m]))) +
+          actions(btn("getSeries", "读取时间序列", resource_id, "primary")) +
+          '<div id="seriesBody"></div>',
+      );
+    }
+    case "getSeries": {
+      const box = $("seriesBody");
+      box.innerHTML = json(
+        await api("/api/metrics_cloud", { resource_id: id, metric: val("seriesType") }),
+      );
+      return;
+    }
+    case "feedSync":
+      if (id === "billing" && !confirm("从 BigQuery 读取账单可能产生查询费用。立即同步一次？")) return;
+      await api("/api/feed_refresh", { feed: id });
+      toast("已请求同步，稍后刷新状态查看结果");
+      return feedRead();
+    case "billPause":
+      await api("/api/billing_pause", { paused: !feedStatus.billing_paused });
+      return feedRead();
     case "machineView":
       machineView = id;
       return render();
@@ -1272,7 +1542,7 @@ async function handle(k, id) {
         archive: "将批次回执及声明文件上传至私人 Drive？大文件经 VPS 中转。",
         close: "确认关闭批次？关闭后不能追加或重试。",
         cloud_logout: "断开本服务的 GCP 短期授权？",
-        disconnect: "清除本服务保存的全部 Google 授权？",
+        disconnect: "清除个人 Google 授权并保留独立的只读采集身份？",
       };
       if (confirmText[k] && confirm(confirmText[k]))
         return act(k, ["archive", "close"].includes(k) ? { batch: id } : { id });

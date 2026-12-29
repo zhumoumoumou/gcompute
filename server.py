@@ -25,6 +25,11 @@ flows = {}
 @asynccontextmanager
 async def lifespan(app):
     init()
+    import feeds
+
+    feeds.init()
+    scheduler.launch(feeds.periodic)
+    scheduler.launch(feeds.collect)
     (ROOT / "index.html").read_text()
     os.makedirs("/tmp/gcompute", mode=0o700, exist_ok=True)
     key = secrets.token_urlsafe(36)

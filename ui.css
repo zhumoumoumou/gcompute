@@ -1230,3 +1230,26 @@ footer {
     font-size: 18px;
   }
 }
+#feedRows .scroll {
+  max-height: min(65vh, 720px);
+}
+#feedRows th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+#feedRows td:first-child,
+#feedRows td:nth-last-child(2) {
+  white-space: normal;
+  min-width: 128px;
+  max-width: 380px;
+  overflow-wrap: anywhere;
+}
+#feedRows .actions {
+  flex-wrap: nowrap;
+}
+.billSource {
+  margin-bottom: 14px;
+  color: #727d95;
+  font-size: 13px;
+}

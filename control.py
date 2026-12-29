@@ -72,6 +72,30 @@ def start_check(s, provider, pool=""):
 
 
 def action(op, a, admin=False):
+    if op == "billing_pause":
+        check(admin and type(a.get("paused")) is bool, "dashboard admin required")
+        with tx() as s:
+            s["billing_paused"] = a["paused"]
+            event(
+                s,
+                "admin",
+                "billing sync paused" if a["paused"] else "billing sync resumed",
+            )
+            return dict(paused=a["paused"])
+    if op in (
+        "feed_status",
+        "price_rows",
+        "price_live",
+        "billing_rows",
+        "metric_rows",
+        "feed_refresh",
+        "metrics_cloud",
+        "metric_jobs",
+        "price_components",
+    ):
+        import feeds
+
+        return feeds.route(op, a, admin)
     if op in (
         "machines",
         "machine_types",
@@ -90,7 +114,12 @@ def action(op, a, admin=False):
 
         with tx(op != "bill_import") as s:
             if op == "costs":
-                return report(s, **a)
+                from feeds import ledger_state
+
+                return report(
+                    ledger_state(s, a.get("source", "auto")),
+                    **{k: v for k, v in a.items() if k != "source"},
+                )
             check(admin, "dashboard admin required")
             return ingest(s, a, op == "bill_import")
     if op in ("pool_check", "pool_remove"):
@@ -400,7 +429,13 @@ def action(op, a, admin=False):
                 ),
                 "release resources first",
             )
-            s.update(vault={}, credits={}, inventory=[], gcp_until=0)
+            meter = s["vault"].get("meter_identity")
+            s.update(
+                vault={"meter_identity": meter} if meter else {},
+                credits={},
+                inventory=[],
+                gcp_until=0,
+            )
             s.pop("uploads", None)
             s.pop("quota_project", None)
             s.pop("next_grant", None)

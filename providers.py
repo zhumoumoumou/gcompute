@@ -58,6 +58,22 @@ def refresh():
             x for x in s["inventory"] if x["provider"] != "colab"
         ]
         s.pop("usage_error", None)
+    try:
+        from feeds import store_samples
+
+        store_samples(
+            "colab_account",
+            [
+                dict(
+                    time_ms=now() * 1000,
+                    balance_cu=c["balance"],
+                    cu_per_hour=c["rate"],
+                    active=c["active"],
+                )
+            ],
+        )
+    except Exception:
+        pass
     return c
 
 
@@ -339,6 +355,22 @@ def stop(r, pool):
 
 
 def colab_code(j):
+    # Keep the resident dictionary in the existing kernel. Sample only during the requested execution.
+    before, payload = _colab_code(j)
+    return (
+        "import json\n_gc_meter={}\nexec("
+        + repr((ROOT / "sampling.py").read_text())
+        + ",_gc_meter)\n"
+        "with _gc_meter['Sampler'](capacity=48) as _gc_samples:\n"
+        + "\n".join(" " + line for line in before.splitlines())
+        + "\n_gc_result="
+        + payload
+        + "\n_gc_result['_samples']=_gc_samples.data()\n"
+        "print('GCOMPUTE_RESULT '+json.dumps(_gc_result,separators=(',',':')))"
+    )
+
+
+def _colab_code(j):
     # No commands or code are taken from the MCP request.
     header = (
         "import json, os, subprocess, shutil\n"
@@ -363,8 +395,7 @@ def colab_code(j):
             + "),"
             + repr(j["id"])
             + ")\n"
-            "print('GCOMPUTE_RESULT '+json.dumps({'result':_gc_value,'vram':vram/1024}))"
-        )
+        ), "{'result':_gc_value,'vram':vram/1024}"
     return header + (
         "if '_gc_store' in globals():_gc_store.clear()\n"
         "ctx={'params':json.loads("
@@ -373,8 +404,7 @@ def colab_code(j):
         + repr(j["id"])
         + "}\n"
         "exec(" + repr(TEMPLATES[j["template"]]) + ",ctx)\n"
-        "print('GCOMPUTE_RESULT '+json.dumps({'result':ctx['result'],'vram':vram/1024}))"
-    )
+    ), "{'result':ctx['result'],'vram':vram/1024}"
 
 
 def remote_request(j, r, pool):
@@ -402,6 +432,36 @@ def remote_request(j, r, pool):
         json.dumps(data), if_generation_match=0, timeout=30
     )
     return stem
+
+
+def collect_worker(j, pool, stem):
+    # Metric uploads are immutable; only read the exact attempt prefix.
+    from feeds import store_samples
+
+    try:
+        bucket = storage(pool)
+        seen = j.setdefault("_seen_samples", set())
+        for obj in bucket.list_blobs(
+            prefix=stem + ".samples-",
+            start_offset=max(seen, default=None),
+            timeout=8,
+            retry=None,
+        ):
+            if obj.name in seen or obj.size > 256000:
+                continue
+            data = json.loads(
+                obj.download_as_bytes(
+                    if_generation_match=obj.generation, timeout=8, retry=None
+                )
+            )
+            if data.get("lease") != j["lease"]:
+                continue
+            store_samples(j["provider"], data["rows"], j)
+            seen.add(obj.name)
+    except Exception:
+        import logging
+
+        logging.getLogger("feeds").warning("worker metrics unavailable")
 
 
 def poll(j, r, pool, stem):
