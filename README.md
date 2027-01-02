@@ -15,6 +15,8 @@ gcompute doctor
 
 Omit the agent names to detect installed clients. The command installs a launcher in `~/.local/bin` without editing PATH. If it is outside PATH, invoke the printed launcher path. For a headless session add `--no-browser`. Open the operator console, sign in and choose **访问管理 → 配对设备**. Compare the displayed name and code to the requesting device before choosing read-only or execution and separately enabling paid work. The code expires in 10 minutes. Restart clients that cache their server list.
 
+Antigravity and Kimi receive portable tool names such as `credits_status` and `machines_used`. The relay maps these back to the exact server names. Codex keeps `credits.status` and `machines.used`. After an update, run `gcompute sync` and reload any client that caches its server list.
+
 All registered clients use the same OS user's credential. That includes jobs, read access and paid permissions. Local processes running as this user share this trust boundary. The client label in access logs is informational. Register separate identities for different trust levels.
 
 | Command | Effect |

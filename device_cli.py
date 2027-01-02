@@ -84,6 +84,8 @@ def config(agent):
     data = dict(
         command=sys.executable, args=["-I", "-B", str(APP), "mcp", "--agent", agent]
     )
+    if agent in ("antigravity", "kimi"):
+        data["args"].insert(4, "--portable")
     if agent == "codex":
         data.update(startup_timeout_sec=60, tool_timeout_sec=180)
     return data
@@ -104,7 +106,8 @@ def change(agent, raw, remove=False):
     if old is not None:
         ensure(
             isinstance(old, dict)
-            and old.get("args") == target["args"]
+            and old.get("args")
+            in (target["args"], [a for a in target["args"] if a != "--portable"])
             and set(old) == set(target),
             "existing unmanaged gcompute entry in " + agent,
         )
@@ -388,7 +391,7 @@ def logout():
     print("logged out")
 
 
-def messages():
+def messages(agent=None):
     return [
         dict(
             jsonrpc="2.0",
@@ -406,7 +409,12 @@ def messages():
             jsonrpc="2.0",
             id=3,
             method="tools/call",
-            params=dict(name="credits.status", arguments={}),
+            params=dict(
+                name="credits_status"
+                if agent in ("antigravity", "kimi")
+                else "credits.status",
+                arguments={},
+            ),
         ),
     ]
 
@@ -424,7 +432,7 @@ def doctor(agents):
             ensure(rec == config(a), "unmanaged registration")
             p = subprocess.run(
                 [rec["command"], *rec["args"]],
-                input="".join(json.dumps(x) + "\n" for x in messages()),
+                input="".join(json.dumps(x) + "\n" for x in messages(a)),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -438,21 +446,68 @@ def doctor(agents):
                 init["serverInfo"]["name"] == "gcompute" and not credits.get("isError"),
                 "health check failed",
             )
-            print(a, "OK", len(tools["tools"]), "tools; credits.status OK")
+            names = [t["name"] for t in tools["tools"]]
+            expected = messages(a)[-1]["params"]["name"]
+            ensure(
+                expected in names and len(names) == len(set(names)),
+                "tool discovery failed",
+            )
+            if a in ("kimi", "antigravity"):
+                ensure(
+                    all(
+                        re.fullmatch("[a-zA-Z0-9_-]{1,64}", "mcp_gcompute_" + n)
+                        for n in names
+                    ),
+                    "invalid tool name",
+                )
+            print(a, "OK", len(names), "tools;", expected, "OK")
         except Exception as e:
             print(a, "failed", type(e).__name__, file=sys.stderr)
             failed.append(a)
     ensure(not failed, "run login and sync to repair")
 
 
-def relay(agent):
+def portable_result(answer, aliases):
+    for tool in answer.get("result", {}).get("tools", []):
+        original = tool["name"]
+        name = original.replace(".", "_")
+        ensure(
+            re.fullmatch("[a-zA-Z0-9_-]{1,64}", "mcp_gcompute_" + name)
+            and aliases.get(name, original) == original,
+            "incompatible MCP tool name",
+        )
+        aliases[name] = original
+        tool["name"] = name
+    return answer
+
+
+def route_call(client, msg, portable, aliases):
+    method = msg.get("method", "")
+    if portable and method == "tools/call":
+        args = msg["params"]
+        name = args["name"]
+        # Some hosts persist a tool list across process restarts.
+        if name not in aliases:
+            portable_result(client.rpc(messages()[2]), aliases)
+        ensure(name in aliases, "unknown tool")
+        msg = dict(msg, params=dict(args, name=aliases[name]))
+    answer = client.rpc(msg)
+    if portable and method == "tools/list" and answer is not None:
+        return portable_result(answer, aliases)
+    return answer
+
+
+def relay(agent, portable=False):
+    portable = portable or agent in ("antigravity", "kimi")
+    aliases = {}
+
     ensure(vault(), "Device not paired. Run gcompute login.")
     for line in sys.stdin.buffer:
         msg = json.loads(line)
         try:
             info = vault()
             ensure(info, "signed out")
-            answer = Relay(info, agent).rpc(msg)
+            answer = route_call(Relay(info, agent), msg, portable, aliases)
         except Exception as e:
             status = getattr(e, "code", None)
             why = (
@@ -492,9 +547,14 @@ def main(revision):
             p.add_argument("--no-browser", action="store_true")
         if cmd == "mcp":
             p.add_argument("--agent", choices=CONFIG)
+            p.add_argument(
+                "--portable",
+                action="store_true",
+                help="Use underscore-only MCP tool names",
+            )
     a = ap.parse_args()
     if a.cmd == "mcp":
-        return relay(a.agent)
+        return relay(a.agent, a.portable)
     if a.cmd == "logout":
         return logout()
     if a.cmd == "update":

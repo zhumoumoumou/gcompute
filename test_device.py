@@ -85,3 +85,32 @@ class Installer(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 d.endpoint(bad)
+
+    def test_portable_names(self):
+        from unittest.mock import Mock
+
+        c = Mock()
+        aliases = {}
+        c.rpc.return_value = {
+            "result": {"tools": [{"name": "credits.status"}, {"name": "machines.used"}]}
+        }
+        r = d.route_call(c, d.messages()[2], True, aliases)
+        self.assertEqual(
+            [t["name"] for t in r["result"]["tools"]],
+            ["credits_status", "machines_used"],
+        )
+        d.route_call(c, d.messages("antigravity")[-1], True, aliases)
+        self.assertEqual(c.rpc.call_args.args[0]["params"]["name"], "credits.status")
+        with self.assertRaises(ValueError):
+            d.portable_result(
+                {"result": {"tools": [{"name": "credits_status"}]}}, aliases
+            )
+
+    def test_sync_legacy_args(self):
+        x = d.config("kimi")
+        x["args"].remove("--portable")
+        rec = json.dumps({"mcpServers": {"gcompute": x}}).encode()
+        self.assertEqual(
+            d.parse("kimi", d.change("kimi", rec))["mcpServers"]["gcompute"],
+            d.config("kimi"),
+        )
