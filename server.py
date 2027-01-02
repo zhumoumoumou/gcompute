@@ -288,6 +288,8 @@ def call(req: Request, op: str, payload: dict):
     if not (ssh or user):
         raise HTTPException(403)
     try:
+        if op == "pair_device" and user:
+            return remote.decide_device(payload)
         if op == "consent" and user:
             return remote.consent(payload)
         if req.state.public and op == "cloud_login":

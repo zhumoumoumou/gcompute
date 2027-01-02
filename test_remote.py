@@ -256,3 +256,50 @@ class Remote(unittest.TestCase):
                     "os.environ", {"GCOMPUTE_TOKEN": "network-placeholder"}
                 ):
                     self.assertEqual(c.token(), "network-placeholder")
+
+    def test_device_pairing(self):
+        start = self.http.post("/device/start", json=dict(label="workstation")).json()
+        poll = lambda key: self.http.post(
+            "/device/poll", json=dict(device_code=key)
+        ).json()
+        key = start["device_code"]
+        self.assertEqual(poll(key)["error"], "authorization_pending")
+        self.assertNotIn(key, str(self.s))
+        self.assertEqual(poll("z" * 48)["error"], "expired_token")
+        decision = dict(
+            code=start["user_code"], label="workstation", decision="execute", paid=True
+        )
+        with self.assertRaises(ValueError):
+            remote.decide_device(dict(decision, label="changed"))
+        remote.decide_device(decision)
+        with self.assertRaises(ValueError):
+            remote.decide_device(decision)
+        c = poll(key)
+        self.assertTrue(c["paid"])
+        self.assertNotIn(c["token"], str(self.s))
+        self.assertEqual(poll(key)["error"], "expired_token")
+        self.assertEqual(self.request(c["token"]).status_code, 200)
+        self.assertEqual(
+            self.http.post(
+                "/device/revoke", headers={"Authorization": "Bearer " + c["token"]}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.request(c["token"]).status_code, 401)
+
+    def test_denial_and_timeout(self):
+        for timeout in (True, False):
+            r = remote.start_device("example")
+            if timeout:
+                with patch("remote.now", return_value=engine.now() + 601):
+                    self.assertEqual(
+                        remote.poll_device(r["device_code"])["error"], "expired_token"
+                    )
+            else:
+                remote.decide_device(
+                    dict(code=r["user_code"], label="example", decision="deny")
+                )
+                self.assertEqual(
+                    remote.poll_device(r["device_code"])["error"], "access_denied"
+                )
+        self.assertFalse(self.s.get("clients"))

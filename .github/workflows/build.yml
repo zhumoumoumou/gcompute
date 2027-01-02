@@ -25,7 +25,9 @@ jobs:
           . "$RUNNER_TEMP/worker-test/bin/activate"
           python -m pip install numpy
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m unittest -v test_training
+          python -m unittest -v test_training test_device
+          python build_device.py gcompute.pyz "$GITHUB_SHA"
+          python -I -B gcompute.pyz --version
       - name: Build and exercise isolated stack
         run: |
           set -euo pipefail
@@ -40,8 +42,8 @@ jobs:
           node --check ui.js
           sh service down
           docker save "$GCOMPUTE_IMAGE" | gzip -1 > gcompute-amd64.tar.gz
-          zip -q gcompute-client.zip client.py cloud_client.py console.cmd cloud.cmd README.md
-          sha256sum gcompute-amd64.tar.gz gcompute-client.zip > SHA256SUMS
+          zip -q gcompute-client.zip gcompute.pyz client.py cloud_client.py console.cmd cloud.cmd README.md
+          sha256sum gcompute-amd64.tar.gz gcompute-client.zip gcompute.pyz > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
@@ -49,6 +51,7 @@ jobs:
           path: |
             gcompute-amd64.tar.gz
             gcompute-client.zip
+            gcompute.pyz
             SHA256SUMS
           retention-days: 2
   publish:
@@ -70,4 +73,4 @@ jobs:
           sha256sum -c SHA256SUMS
           tag="build-$GITHUB_SHA"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$tag" gcompute-amd64.tar.gz gcompute-client.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "gcompute ${GITHUB_SHA:0:10}" --notes "Linux amd64 Docker image and portable SSH client · CI run $GITHUB_RUN_ID" --latest
+          gh release create "$tag" gcompute-amd64.tar.gz gcompute-client.zip gcompute.pyz SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "gcompute ${GITHUB_SHA:0:10}" --notes "Linux amd64 Docker image and device installer and SSH client · CI run $GITHUB_RUN_ID" --latest

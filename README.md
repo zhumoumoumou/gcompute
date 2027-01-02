@@ -4,6 +4,31 @@ Self-hosted, single-operator job queue for Google Colab, Compute Engine and Clou
 
 **Status** · Experimental. Demo mode works without any Google credentials. No cloud provisioning by default. Billing limits are estimates and can't guarantee zero charges.
 
+## Install one relay for Codex, Antigravity and Kimi Code
+
+Download [gcompute.pyz](https://github.com/zhumoumoumou/gcompute/releases/latest/download/gcompute.pyz) and compare its SHA-256 with the [release checksums](https://github.com/zhumoumoumou/gcompute/releases/latest/download/SHA256SUMS). Requires Python 3.11 or later. Windows uses Windows Credential Manager. macOS and Linux require Python `keyring` with an unlocked native Keychain or Secret Service. The installer never falls back to a plaintext token file.
+
+```powershell
+python -I -B gcompute.pyz install codex antigravity kimi --url https://YOUR-HOST/mcp
+gcompute doctor
+```
+
+Omit the agent names to detect installed clients. The command installs a launcher in `~/.local/bin` without editing PATH. If it is outside PATH, invoke the printed launcher path. For a headless session add `--no-browser`. Open the operator console, sign in and choose **访问管理 → 配对设备**. Compare the displayed name and code to the requesting device before choosing read-only or execution and separately enabling paid work. The code expires in 10 minutes. Restart clients that cache their server list.
+
+All registered clients use the same OS user's credential. That includes jobs, read access and paid permissions. Local processes running as this user share this trust boundary. The client label in access logs is informational. Register separate identities for different trust levels.
+
+| Command | Effect |
+|---|---|
+| `gcompute login --url https://YOUR-HOST/mcp` | Pair or reconnect after revocation. |
+| `gcompute install` / `gcompute sync` | Discover and register clients. Refuse unmanaged same-name entries. |
+| `gcompute doctor` | Launch each configured stdio command, initialize MCP, list tools and call `credits.status`. Does not launch an LLM. |
+| `gcompute update` | Check the official release publisher, revision and asset digest before replacing the relay. |
+| `gcompute logout` | Revoke the device server-side and delete its local credential. |
+| `gcompute uninstall kimi` | Remove one managed registration only. |
+| `gcompute uninstall` | Log out, remove managed registrations, relay and launcher. Keep backups. |
+
+The installer manages the `gcompute` entry in `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json` and `~/.kimi-code/mcp.json`, respecting CODEX_HOME and KIMI_CODE_HOME. Backups under `~/.local/share/gcompute/backups` use Windows user DPAPI or private files with mode 0600 on Unix. JSON files must contain strict JSON or be empty. Linked configuration files are refused. Project-local overrides may mask a global entry. Inspect them separately. Do not put tokens or SSH credentials in agent configuration files.
+
 ## Start
 
 Use a dedicated, trusted Linux amd64 host with OpenSSH, Docker Compose v2, Python 3 and access to Docker via noninteractive sudo. Clone to `~/gcompute` on the host, then run:

@@ -208,7 +208,7 @@ def authenticate(token, origin, method):
                     and c.get("sub")
                 )
                 or (
-                    kind == "bearer"
+                    kind in ("bearer", "device")
                     and secrets.compare_digest(c.get("key_hash", ""), h)
                 )
                 or (

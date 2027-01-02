@@ -88,6 +88,9 @@ async def remote(req: Request):
         if method in ("tools/list", "ping", "initialize", "notifications/initialized")
         else "other"
     )
+    agent = req.headers.get("user-agent", "").removeprefix("gcompute-device/")
+    if agent in {"codex", "antigravity", "kimi"}:
+        label = agent + " · " + label
     c = await asyncio.to_thread(access.authenticate, token, origin, label)
     if not c:
         return challenge(origin)
@@ -252,7 +255,101 @@ def exchange(s, a, origin):
     )
 
 
+def start_device(label):
+    check(
+        isinstance(label, str) and 0 < len(label.strip()) <= 64 and label.isprintable(),
+        "invalid device name",
+    )
+    with tx() as s:
+        pending = bounded(s, "pairings")
+        code = secret()
+        while True:
+            user = "".join(
+                secrets.choice("BCDFGHJKLMNPQRSTVWXZ23456789") for _ in range(8)
+            )
+            if not any(x["user"] == user for x in pending.values()):
+                break
+        pending[sha(code)] = dict(label=label, user=user, expires=now() + 600)
+        return dict(
+            user_code=user[:4] + "-" + user[4:],
+            device_code=code,
+            expires_in=600,
+            interval=5,
+        )
+
+
+def decide_device(a):
+    code = a["code"].upper().replace("-", "").strip()
+    with tx() as s:
+        p = next(
+            (
+                p
+                for p in s.get("pairings", {}).values()
+                if p["user"] == code and p["expires"] > now() and "decision" not in p
+            ),
+            None,
+        )
+        check(p, "invalid or expired pairing code")
+        if "decision" not in a:
+            return dict(label=p["label"], expires=p["expires"], budget=s.get("budget"))
+        check(
+            a["decision"] in ("read", "execute", "deny") and a["label"] == p["label"],
+            "invalid approval",
+        )
+        p.update(
+            decision=a["decision"],
+            paid=a["decision"] == "execute" and a.get("paid") is True,
+        )
+        return dict(ok=True)
+
+
+def poll_device(key):
+    with tx() as s:
+        pending = s.get("pairings", {})
+        item = pending.get(sha(key))
+        if not item or item["expires"] <= now():
+            return dict(error="expired_token")
+        if not item.get("decision"):
+            return dict(error="authorization_pending")
+        del pending[sha(key)]
+        if item["decision"] == "deny":
+            return dict(error="access_denied")
+        c = access.new_client(
+            s, item["label"], item["decision"], item["paid"], type="device"
+        )
+        return {**access.issue(c), "role": c["role"], "paid": c["paid"]}
+
+
 def attach(app):
+    @app.post("/device/start")
+    def begin(req: Request, payload: dict):
+        endpoint(req)
+        try:
+            return start_device(payload.get("label"))
+        except ValueError:
+            return invalid()
+
+    @app.post("/device/poll")
+    def poll(req: Request, payload: dict):
+        endpoint(req)
+        code = payload.get("device_code")
+        if not isinstance(code, str) or len(code) != 48:
+            return invalid()
+        return poll_device(code)
+
+    @app.post("/device/revoke")
+    def logout(req: Request):
+        origin = endpoint(req)
+        auth = req.headers.get("authorization", "")
+        c = (
+            access.authenticate(auth.removeprefix("Bearer "), origin, "device.logout")
+            if auth.startswith("Bearer gc_")
+            else None
+        )
+        if not c or c["type"] != "device":
+            raise HTTPException(401)
+        return access.manage("revoke", dict(id=c["id"]))
+
     app.add_api_route("/mcp", remote, methods=["GET", "POST", "DELETE"])
 
     @app.get("/.well-known/oauth-protected-resource/mcp")

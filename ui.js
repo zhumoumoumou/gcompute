@@ -1260,7 +1260,7 @@ async function showAccess() {
   devices = d;
   const who = (id) => d.clients.find((c) => c.id === id)?.label || "已移除";
   $("accessBody").innerHTML =
-    `<div class="twocol">${panel("远程 MCP", pair({ "HTTPS 地址": d.origin ? d.origin + "/mcp" : "未部署", 执行身份: d.renewable ? "独立 · 自动续期" : "个人 · 短期授权", 付费调度: d.halted ? "紧急停止" : s.policy.cloud_enabled ? "已开启" : "已关闭", 当前付费并发: d.usage.concurrent }) + actions(btn("entry", "一次性后台链接"), d.halted ? btn("unlock", "解除紧急停止") : btn("halt", "停止付费算力", "", "danger")) + "<p>后台链接 90 秒内有效，仅限本人在可信设备上使用。</p>")}
+    `<div class="twocol">${panel("远程 MCP", pair({ "HTTPS 地址": d.origin ? d.origin + "/mcp" : "未部署", 执行身份: d.renewable ? "独立 · 自动续期" : "个人 · 短期授权", 付费调度: d.halted ? "紧急停止" : s.policy.cloud_enabled ? "已开启" : "已关闭", 当前付费并发: d.usage.concurrent }) + actions(btn("pairStart", "配对设备"), btn("entry", "一次性后台链接"), d.halted ? btn("unlock", "解除紧急停止") : btn("halt", "停止付费算力", "", "danger")) + "<p>后台链接 90 秒内有效，仅限本人在可信设备上使用。</p>")}
  ${panel("付费预算", '<div class="formgrid">' + budgetFields("cap", d.budget) + "</div><p>按 UTC 重置 · 今日预留 " + rate(d.usage.day) + " · 本月预留 " + rate(d.usage.month) + "</p><p>按每次尝试的最大费用预留，重试再次计入。实际费用以云账单为准。</p>" + actions(prime("saveBudget", "保存预算", "check")))}</div>
  ${panel(
    "客户端",
@@ -1268,7 +1268,7 @@ async function showAccess() {
      ["客户端", "凭据", "权限", "今日 / 本月预留", "最近调用", "状态", "管理"],
      d.clients.map((c) => [
        esc(c.label),
-       esc({ bearer: "令牌", oidc: "Cloud OIDC", oauth: "OAuth" }[c.type]),
+       esc({ device: "设备", bearer: "令牌", oidc: "Cloud OIDC", oauth: "OAuth" }[c.type]),
        c.role === "read" ? "只读" : c.paid ? "执行 · 可付费" : "执行 · 禁止付费",
        rate(c.reserved.day) + " / " + rate(c.reserved.month),
        date(c.last),
@@ -1353,6 +1353,32 @@ async function showSignin() {
     document.head.append(js);
   }
 }
+let pairing;
+function pairStart() {
+  modal(
+    "配对新设备",
+    "<p>在新设备运行 gcompute login，输入终端显示的配对码。请勿批准陌生人发送的配对码。</p>" +
+      field("pairCode", "配对码", "", "text", "XXXX-XXXX") +
+      actions(btn("x", "取消"), prime("pairLookup", "核对设备", "check")),
+  );
+}
+async function reviewPair(code) {
+  const p = await api("/api/pair_device", { code });
+  pairing = { code, label: p.label };
+  modal(
+    "核对配对码",
+    pair({ 设备: p.label, 配对码: code, 过期时间: date(p.expires) }) +
+      "<p>请与设备终端逐字核对。此电脑上接入的所有客户端将共享此身份，能读取机器记录、费用和指标。</p>" +
+      select("pairRole", "设备权限", { read: "只读", execute: "执行任务" }) +
+      tick("pairPaid", "允许 GCP 付费（仅执行权限可用）", false) +
+      (p.budget
+        ? pair({
+            "单次 / 每日 / 每月上限": [p.budget.job, p.budget.day, p.budget.month].map(rate).join(" / "),
+          })
+        : "") +
+      actions(btn("pairDeny", "拒绝"), prime("pairApprove", "确认配对", "check")),
+  );
+}
 async function authorizeDevice() {
   const request = location.hash.slice(7);
   const r = await api("/api/consent", { request });
@@ -1372,6 +1398,25 @@ async function handle(k, id) {
   let j = s.jobs.find((x) => x.id === id),
     r = s.resources.find((x) => x.id === id);
   switch (k) {
+    case "pairStart":
+      return pairStart();
+    case "pairLookup":
+      return reviewPair(val("pairCode").toUpperCase());
+    case "pairDeny":
+    case "pairApprove": {
+      const a = {
+        ...pairing,
+        decision: k === "pairDeny" ? "deny" : val("pairRole"),
+        paid: bool("pairPaid"),
+      };
+      if (a.paid && a.decision === "read") throw Error("允许付费需要选择执行权限");
+      await api("/api/pair_device", a);
+      pairing = null;
+      dismiss();
+      location.hash = "access";
+      toast(k === "pairDeny" ? "已拒绝" : "已批准。设备领取后可在此撤销。");
+      return;
+    }
     case "aclCreate":
       return clientDialog();
     case "aclEdit":
@@ -1790,6 +1835,8 @@ async function start() {
   navigate();
   await refresh(true);
   if (hash.startsWith("#oauth=")) await authorizeDevice();
+  if (hash === "#pair") pairStart();
+  if (/^#pair=[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(hash)) await reviewPair(hash.slice(6));
   const info = await fetch("/health").then((r) => r.json());
   $("revision").textContent = info.revision?.slice(0, 7) || "";
   poller = setInterval(() => {
